@@ -7,6 +7,11 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
+# 源码含中文字符串，MSVC 需显式按 UTF-8 编译
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
 find_package(Qt6 REQUIRED COMPONENTS Widgets OpenGL OpenGLWidgets)
 
 set(VIEWER3D_BIN_DIR    ${CMAKE_BINARY_DIR}/bin)
@@ -73,8 +78,9 @@ add_custom_target(viewer3d_runtime ALL
             ${CMAKE_SOURCE_DIR}/data ${VIEWER3D_BIN_DIR}/data
     COMMENT "Copy runtime data to bin/")
 
-add_subdirectory(core)      # 内核：主窗口、渲染视口、插件管理、纹理工具（DLL）
+add_subdirectory(third_party)  # 内置依赖：Dear ImGui（cgltf 为单头文件）
+add_subdirectory(core)      # 内核：主窗口、渲染视口、glTF/PBR 渲染、ImGui 编辑器、插件管理（DLL）
 add_subdirectory(scenes)    # 场景库：任务1走廊、任务2环境映射控件（静态库）
-add_subdirectory(app)       # 主程序 viewer3d.exe（任务3：插件化 3D 模型查看器）
+add_subdirectory(app)       # 主程序 viewer3d.exe（任务3：插件化 3D 模型查看器 + 渲染器编辑器）
 add_subdirectory(demos)     # 独立演示：task1_mipmap.exe、task2_envmap.exe
 add_subdirectory(plugins)   # 插件：自动扫描 plugins/ 下每个含 CMakeLists.txt 的子目录
