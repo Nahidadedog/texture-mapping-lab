@@ -1,6 +1,8 @@
 #pragma once
 
+#include <QHash>
 #include <QObject>
+#include <QPixmap>
 #include <QString>
 
 #include "PluginInterface.h"
@@ -27,7 +29,9 @@ public:
 
     void initialize(ViewerContext* ctx) override { m_ctx = ctx; }
     QWidget* createUi() override;
-    void onWindowResize() override;
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
     void loadTextureImages();
@@ -40,4 +44,7 @@ private:
     QPushButton* m_selectedBtn = nullptr;
     QString m_selectedPath;
     QString m_textureDir;
+
+    QHash<QString, QPixmap> m_thumbCache; // 当前缩略图尺寸下的缓存
+    int m_thumbSize = 0;
 };

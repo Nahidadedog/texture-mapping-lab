@@ -1,4 +1,4 @@
-#include "Mesh.h"
+#include "legacy_obj.h"
 
 #include <QFile>
 #include <QHash>
@@ -6,9 +6,13 @@
 #include <array>
 #include <cmath>
 
+// 下面是实现细节，与重构前的 core/Mesh.cpp 逐行一致：
+// QFile::readLine 逐行读 + trimmed().simplified().split(' ') 切分 +
+// QByteArray::toInt/toFloat（带 locale 处理）+ QHash 去重。
+// 每个面角点都会产生若干次堆分配，这就是基线慢的原因。
+
 namespace {
 
-// OBJ 面片角点索引三元组（已解析为 0 基，-1 表示缺失）
 struct ObjIndex
 {
     int v = -1, t = -1, n = -1;
@@ -29,7 +33,6 @@ int resolveIndex(const QByteArray& s, int count, bool* ok)
         *ok = false;
         return -1;
     }
-    // OBJ 索引 1 基，负数表示相对末尾
     idx = (idx > 0) ? idx - 1 : count + idx;
     if (idx < 0 || idx >= count) {
         *ok = false;
@@ -50,7 +53,7 @@ ObjIndex parseFaceToken(const QByteArray& token, int nv, int nt, int nn, bool* o
 
 } // namespace
 
-bool Mesh::loadFromObj(const QString& path, QString* errorMessage)
+bool LegacyMesh::loadFromObj(const QString& path, QString* errorMessage)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -61,10 +64,10 @@ bool Mesh::loadFromObj(const QString& path, QString* errorMessage)
     std::vector<QVector3D> rawVerts;
     std::vector<QVector2D> rawUvs;
     std::vector<QVector3D> rawNormals;
-    std::vector<std::array<ObjIndex, 3>> triangles; // 已三角化
+    std::vector<std::array<ObjIndex, 3>> triangles;
 
-    bool needNormals = false;   // 存在缺法线索引的面
-    bool needTexCoords = false; // 存在缺纹理坐标的面
+    bool needNormals = false;
+    bool needTexCoords = false;
 
     QByteArray line;
     while (!(line = file.readLine()).isNull()) {
@@ -96,7 +99,6 @@ bool Mesh::loadFromObj(const QString& path, QString* errorMessage)
                 if (corners[i].n < 0) needNormals = true;
                 if (corners[i].t < 0) needTexCoords = true;
             }
-            // 扇形三角化
             for (int i = 1; i + 1 < cornerCount; ++i)
                 triangles.push_back({corners[0], corners[i], corners[i + 1]});
         }
@@ -107,8 +109,6 @@ bool Mesh::loadFromObj(const QString& path, QString* errorMessage)
         return false;
     }
 
-    // 顶点去重：(v, vt, vn) 三元组唯一 -> 输出顶点。
-    // 若需重算法线/纹理坐标，则该项与位置绑定，键中按常量处理。
     QHash<ObjIndex, unsigned int> remap;
     remap.reserve(triangles.size());
     m_positions.clear();
@@ -151,7 +151,7 @@ bool Mesh::loadFromObj(const QString& path, QString* errorMessage)
     return true;
 }
 
-void Mesh::computeNormals()
+void LegacyMesh::computeNormals()
 {
     m_normals.assign(m_positions.size(), 0.0f);
     for (size_t i = 0; i + 2 < m_indices.size(); i += 3) {
@@ -159,7 +159,7 @@ void Mesh::computeNormals()
         const QVector3D a(m_positions[ia * 3], m_positions[ia * 3 + 1], m_positions[ia * 3 + 2]);
         const QVector3D b(m_positions[ib * 3], m_positions[ib * 3 + 1], m_positions[ib * 3 + 2]);
         const QVector3D c(m_positions[ic * 3], m_positions[ic * 3 + 1], m_positions[ic * 3 + 2]);
-        const QVector3D n = QVector3D::crossProduct(b - a, c - a); // 面积加权
+        const QVector3D n = QVector3D::crossProduct(b - a, c - a);
         for (unsigned int idx : {ia, ib, ic}) {
             m_normals[idx * 3]     += n.x();
             m_normals[idx * 3 + 1] += n.y();
@@ -173,9 +173,8 @@ void Mesh::computeNormals()
     }
 }
 
-void Mesh::generateCylindricalTexCoords()
+void LegacyMesh::generateCylindricalTexCoords()
 {
-    // 绕 Y 轴的柱面投影（对应 VTK 版 vtkTextureMapToCylinder）
     QVector3D minP, maxP;
     for (size_t i = 0; i < m_positions.size(); i += 3) {
         const QVector3D p(m_positions[i], m_positions[i + 1], m_positions[i + 2]);
@@ -196,7 +195,7 @@ void Mesh::generateCylindricalTexCoords()
     }
 }
 
-void Mesh::computeBounds()
+void LegacyMesh::computeBounds()
 {
     if (m_positions.empty())
         return;

@@ -60,6 +60,12 @@ void ToolbarPlugin::setDisplayMode(int mode)
 
 void ToolbarPlugin::onDestroy()
 {
-    delete m_toolbar;
-    m_toolbar = nullptr;
+    // 工具栏由主窗口持有：先从 QMainWindow 的布局里摘掉，再删除，
+    // 避免主窗口的内部布局留下悬空指针。
+    if (m_toolbar) {
+        if (m_ctx && m_ctx->mainWindow)
+            m_ctx->mainWindow->removeToolBar(m_toolbar);
+        delete m_toolbar;
+        m_toolbar = nullptr;
+    }
 }

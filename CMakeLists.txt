@@ -5,9 +5,11 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
-set(CMAKE_AUTOUIC ON)
+set(CMAKE_AUTOUIC OFF)                  # 项目里没有 .ui 文件，不必每次构建扫描
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)   # 生成 compile_commands.json（clangd / 复现编译问题）
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets OpenGL OpenGLWidgets)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets OpenGL OpenGLWidgets)
+find_package(OpenGL QUIET)   # tools/bench 用系统 GL 库读显卡名；找不到也不影响主体构建
 
 set(VIEWER3D_BIN_DIR    ${CMAKE_BINARY_DIR}/bin)
 set(VIEWER3D_PLUGIN_DIR ${VIEWER3D_BIN_DIR}/plugins)
@@ -17,6 +19,16 @@ set(VIEWER3D_PLUGIN_DIR ${VIEWER3D_BIN_DIR}/plugins)
 if(UNIX AND NOT APPLE)
     set(CMAKE_BUILD_RPATH "\$ORIGIN;\$ORIGIN/..")
 endif()
+
+# 统一编译警告：MSVC 用 /W4 + /permissive-，GCC/Clang 用 -Wall -Wextra。
+# /utf-8 保证源码里的中文在 MSVC 下按 UTF-8 解析（否则会按系统 GBK 解码成乱码）。
+function(viewer3d_set_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+    endif()
+endfunction()
 
 # 普通目标：exe/dll 输出到 bin/
 function(viewer3d_set_output target)
@@ -46,6 +58,7 @@ function(viewer3d_add_plugin target)
             RUNTIME_OUTPUT_DIRECTORY_${CFG} ${VIEWER3D_PLUGIN_DIR}
             LIBRARY_OUTPUT_DIRECTORY_${CFG} ${VIEWER3D_PLUGIN_DIR})
     endforeach()
+    viewer3d_set_warnings(${target})
 endfunction()
 
 # 可执行程序：构建后自动部署 Qt 运行库到 bin/（同时扫描核心库，否则会漏 OpenGL 模块）
@@ -58,23 +71,29 @@ function(viewer3d_deploy target)
     endif()
 endfunction()
 
-# 运行时文件（插件配置 + data 素材）统一拷贝到 bin/，只拷贝有变化的文件
-# copy_directory_if_different 需要 CMake 3.26+；Ubuntu 22.04 自带 3.22，退回 copy_directory
-if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.26)
-    set(_copy_dir_cmd copy_directory_if_different)
-else()
-    set(_copy_dir_cmd copy_directory)
-endif()
+# 运行时文件（插件配置 + data 素材）统一拷贝到 bin/。
+# 逐文件 copy_if_different：只拷贝内容有变化的文件，避免 35MB 素材
+# 在每次增量构建时被整目录重拷一遍。
+# 注意：不能把这些命令直接塞进 add_custom_target——文件数多时 MSBuild 的
+# 自定义生成命令行会超长（表现为退出码 9009），所以先生成一个 CMake 脚本再执行。
+file(GLOB_RECURSE _viewer3d_data_files CONFIGURE_DEPENDS
+     RELATIVE "${CMAKE_SOURCE_DIR}/data" "${CMAKE_SOURCE_DIR}/data/*")
+set(_viewer3d_sync_script "${CMAKE_BINARY_DIR}/sync_runtime.cmake")
+file(WRITE "${_viewer3d_sync_script}"
+     "file(MAKE_DIRECTORY \"${VIEWER3D_BIN_DIR}\")\n"
+     "file(MAKE_DIRECTORY \"${VIEWER3D_BIN_DIR}/data\")\n"
+     "file(COPY_FILE \"${CMAKE_SOURCE_DIR}/plugin_config.json\" \"${VIEWER3D_BIN_DIR}/plugin_config.json\" ONLY_IF_DIFFERENT)\n")
+foreach(_file ${_viewer3d_data_files})
+    file(APPEND "${_viewer3d_sync_script}"
+         "file(COPY_FILE \"${CMAKE_SOURCE_DIR}/data/${_file}\" \"${VIEWER3D_BIN_DIR}/data/${_file}\" ONLY_IF_DIFFERENT)\n")
+endforeach()
 add_custom_target(viewer3d_runtime ALL
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${VIEWER3D_BIN_DIR}
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_SOURCE_DIR}/plugin_config.json ${VIEWER3D_BIN_DIR}/plugin_config.json
-    COMMAND ${CMAKE_COMMAND} -E ${_copy_dir_cmd}
-            ${CMAKE_SOURCE_DIR}/data ${VIEWER3D_BIN_DIR}/data
-    COMMENT "Copy runtime data to bin/")
+    COMMAND ${CMAKE_COMMAND} -P "${_viewer3d_sync_script}"
+    COMMENT "Sync runtime data to bin/")
 
-add_subdirectory(core)      # 内核：主窗口、渲染视口、插件管理、纹理工具（DLL）
+add_subdirectory(core)      # 内核：abi / model / render / shell（DLL）
 add_subdirectory(scenes)    # 场景库：任务1走廊、任务2环境映射控件（静态库）
 add_subdirectory(app)       # 主程序 viewer3d.exe（任务3：插件化 3D 模型查看器）
 add_subdirectory(demos)     # 独立演示：task1_mipmap.exe、task2_envmap.exe
 add_subdirectory(plugins)   # 插件：自动扫描 plugins/ 下每个含 CMakeLists.txt 的子目录
+add_subdirectory(tools)     # 开发期工具：viewer_bench（性能对比），可用 -DVIEWER3D_BUILD_TOOLS=OFF 关闭

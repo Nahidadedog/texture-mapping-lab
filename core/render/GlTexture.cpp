@@ -1,9 +1,9 @@
-#include "TextureUtils.h"
+#include "GlTexture.h"
 
+#include <QColor>
 #include <QCoreApplication>
 #include <QDir>
 #include <QOpenGLFunctions_3_3_Core>
-#include <QtMath>
 
 #include <algorithm>
 #include <cmath>
@@ -13,81 +13,6 @@
 #endif
 
 namespace TextureUtils {
-
-// ============================================================
-// 过滤方式
-// ============================================================
-
-QList<Filter> allFilters()
-{
-    return {Filter::Nearest, Filter::Linear,
-            Filter::NearestMipmapNearest, Filter::LinearMipmapNearest,
-            Filter::NearestMipmapLinear, Filter::LinearMipmapLinear};
-}
-
-QString filterName(Filter f)
-{
-    switch (f) {
-    case Filter::Nearest:              return QStringLiteral("GL_NEAREST");
-    case Filter::Linear:               return QStringLiteral("GL_LINEAR");
-    case Filter::NearestMipmapNearest: return QStringLiteral("GL_NEAREST_MIPMAP_NEAREST");
-    case Filter::LinearMipmapNearest:  return QStringLiteral("GL_LINEAR_MIPMAP_NEAREST");
-    case Filter::NearestMipmapLinear:  return QStringLiteral("GL_NEAREST_MIPMAP_LINEAR");
-    case Filter::LinearMipmapLinear:   return QStringLiteral("GL_LINEAR_MIPMAP_LINEAR");
-    }
-    return {};
-}
-
-QString filterDescription(Filter f)
-{
-    switch (f) {
-    case Filter::Nearest:
-        return QStringLiteral("最近点采样，不用 mipmap：远处闪烁、摩尔纹最严重");
-    case Filter::Linear:
-        return QStringLiteral("双线性采样，不用 mipmap：近处平滑，远处仍有摩尔纹");
-    case Filter::NearestMipmapNearest:
-        return QStringLiteral("选最近一层 mipmap + 最近点：远处不闪，但层与层之间有明显分界");
-    case Filter::LinearMipmapNearest:
-        return QStringLiteral("选最近一层 mipmap + 双线性：层内平滑，层间仍有分界线");
-    case Filter::NearestMipmapLinear:
-        return QStringLiteral("相邻两层 mipmap 线性混合 + 最近点：层间过渡平滑，层内略有颗粒");
-    case Filter::LinearMipmapLinear:
-        return QStringLiteral("三线性过滤：两层各双线性再混合，远近都平滑，画质最好");
-    }
-    return {};
-}
-
-unsigned int glMinFilter(Filter f)
-{
-    switch (f) {
-    case Filter::Nearest:              return GL_NEAREST;
-    case Filter::Linear:               return GL_LINEAR;
-    case Filter::NearestMipmapNearest: return GL_NEAREST_MIPMAP_NEAREST;
-    case Filter::LinearMipmapNearest:  return GL_LINEAR_MIPMAP_NEAREST;
-    case Filter::NearestMipmapLinear:  return GL_NEAREST_MIPMAP_LINEAR;
-    case Filter::LinearMipmapLinear:   return GL_LINEAR_MIPMAP_LINEAR;
-    }
-    return GL_LINEAR;
-}
-
-unsigned int glMagFilter(Filter f)
-{
-    // 放大（纹素比像素大）时不存在"更小的层"，只能用 NEAREST 或 LINEAR。
-    // 这里让放大方式与缩小方式的"层内采样"保持一致。
-    switch (f) {
-    case Filter::Nearest:
-    case Filter::NearestMipmapNearest:
-    case Filter::NearestMipmapLinear:
-        return GL_NEAREST;
-    default:
-        return GL_LINEAR;
-    }
-}
-
-bool usesMipmap(Filter f)
-{
-    return f != Filter::Nearest && f != Filter::Linear;
-}
 
 // ============================================================
 // 2D 纹理
@@ -145,15 +70,26 @@ unsigned int createTexture2D(QOpenGLFunctions_3_3_Core* gl, const QImage& image,
     gl->glBindTexture(GL_TEXTURE_2D, tex);
     gl->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 
-    // QImage 第 0 行在图片顶部，而 OpenGL 纹理坐标 t=0 在底部，所以上下翻转后再上传
-    const std::vector<QImage> chain = buildMipChain(image.mirrored(), tintLevels);
-    for (int level = 0; level < int(chain.size()); ++level) {
-        const QImage& img = chain[level];
-        gl->glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, img.width(), img.height(), 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
+    if (tintLevels) {
+        // 调试模式：逐层染色只能靠 CPU 生成整条链
+        const std::vector<QImage> chain = buildMipChain(image, true);
+        for (int level = 0; level < int(chain.size()); ++level) {
+            const QImage& img = chain[level];
+            gl->glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, img.width(), img.height(), 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
+        }
+        gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+        gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, int(chain.size()) - 1);
+    } else {
+        // 常规路径：只上传第 0 层，其余交给 GPU 生成，CPU 不再逐层缩放。
+        // （bench 实测：1024² 纹理下驱动开销 + 上传约 8~14 ms，并不比 CPU 链快多少；
+        //   纹理越大 CPU 链按 4 倍/层增长，GPU 路径的优势才明显。）
+        const QImage src = image.convertToFormat(QImage::Format_RGBA8888);
+        gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, src.width(), src.height(), 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, src.constBits());
+        gl->glGenerateMipmap(GL_TEXTURE_2D);
     }
-    gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-    gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, int(chain.size()) - 1);
+
     gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     applyFilter(gl, GL_TEXTURE_2D, Filter::LinearMipmapLinear);
@@ -184,7 +120,7 @@ QImage makeCheckerboard(int size, int cell)
 }
 
 // ============================================================
-// 全景图 -> 立方体贴图
+// 全景图 -> 立方体贴图（CPU 兜底路径）
 // ============================================================
 
 namespace {

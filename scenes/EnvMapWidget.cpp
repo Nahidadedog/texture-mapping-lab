@@ -12,8 +12,13 @@
 #include <QWheelEvent>
 #include <QtMath>
 
+#include <memory>
+
+#include "CubeMapBaker.h"
+#include "GlProgram.h"
 #include "Primitives.h"
 #include "TextureUtils.h"
+#include "Async.h"
 
 namespace {
 
@@ -67,38 +72,6 @@ void main()
 }
 )GLSL";
 
-// ---------------- 天空盒着色器 ----------------
-const char* kSkyVert = R"GLSL(
-#version 330 core
-layout(location = 0) in vec3 aPos;
-uniform mat4 uProj;
-uniform mat4 uViewRot;   // 去掉平移的视图矩阵：天空盒永远包围观察者
-out vec3 vDir;
-void main()
-{
-    vDir = aPos;
-    vec4 p = uProj * uViewRot * vec4(aPos, 1.0);
-    gl_Position = p.xyww;   // z = w，透视除法后深度恒为 1（最远）
-}
-)GLSL";
-
-const char* kSkyFrag = R"GLSL(
-#version 330 core
-in vec3 vDir;
-uniform samplerCube uEnv;
-out vec4 fragColor;
-void main() { fragColor = vec4(texture(uEnv, vDir).rgb, 1.0); }
-)GLSL";
-
-QOpenGLShaderProgram* makeProgram(const char* vs, const char* fs)
-{
-    auto* p = new QOpenGLShaderProgram;
-    p->addShaderFromSourceCode(QOpenGLShader::Vertex, vs);
-    p->addShaderFromSourceCode(QOpenGLShader::Fragment, fs);
-    p->link();
-    return p;
-}
-
 constexpr float kMinDist = 2.2f;
 constexpr float kMaxDist = 40.0f;
 
@@ -125,7 +98,7 @@ EnvMapWidget::EnvMapWidget(QWidget* parent) : QOpenGLWidget(parent)
         "font-family:'Microsoft YaHei';font-size:13px;}"));
     m_hud->move(10, 10);
 
-    // 立方体自转动画
+    // 立方体自转动画：只在可见时运行
     m_timer.setInterval(16);
     connect(&m_timer, &QTimer::timeout, this, [this] {
         const float dt = qMin(0.1f, m_clock.restart() / 1000.0f);
@@ -134,7 +107,6 @@ EnvMapWidget::EnvMapWidget(QWidget* parent) : QOpenGLWidget(parent)
             update();
         }
     });
-    m_timer.start();
     m_clock.start();
 
     updateHud();
@@ -143,12 +115,12 @@ EnvMapWidget::EnvMapWidget(QWidget* parent) : QOpenGLWidget(parent)
 EnvMapWidget::~EnvMapWidget()
 {
     makeCurrent();
-    if (m_envTex) glDeleteTextures(1, &m_envTex);
-    destroy(m_sphere);
-    destroy(m_cube);
-    destroy(m_skyCube);
-    delete m_objProg;
-    delete m_skyProg;
+    if (m_envTex)
+        glDeleteTextures(1, &m_envTex);
+    m_sphere.destroy();
+    m_cube.destroy();
+    m_skybox.destroy();
+    m_objProg.reset();
     doneCurrent();
 }
 
@@ -174,7 +146,10 @@ QString EnvMapWidget::envDir()
 void EnvMapWidget::setPanorama(const QString& path)
 {
     m_panoPath = path;
-    m_envDirty = true;
+    if (isValid())
+        loadPanorama(path);
+    else
+        m_panoSerial++; // 尚未初始化，initializeGL 会按 m_panoPath 加载
     updateHud();
     update();
 }
@@ -217,65 +192,54 @@ void EnvMapWidget::resetView()
 // OpenGL
 // ============================================================
 
-template <typename MeshT>
-EnvMapWidget::GpuMesh EnvMapWidget::upload(const MeshT& m)
-{
-    GpuMesh g;
-    glGenVertexArrays(1, &g.vao);
-    glBindVertexArray(g.vao);
-    glGenBuffers(1, &g.vbo);
-    glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
-    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(m.vertices.size() * sizeof(float)), m.vertices.data(), GL_STATIC_DRAW);
-    glGenBuffers(1, &g.ibo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(m.indices.size() * sizeof(unsigned)), m.indices.data(),
-                 GL_STATIC_DRAW);
-    const GLsizei stride = Primitives::MeshData::kStride * sizeof(float);
-    glEnableVertexAttribArray(0); // 位置
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
-    glEnableVertexAttribArray(1); // 法线
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
-    glBindVertexArray(0);
-    g.count = GLsizei(m.indices.size());
-    return g;
-}
-
-void EnvMapWidget::destroy(GpuMesh& g)
-{
-    if (g.ibo) glDeleteBuffers(1, &g.ibo);
-    if (g.vbo) glDeleteBuffers(1, &g.vbo);
-    if (g.vao) glDeleteVertexArrays(1, &g.vao);
-    g = GpuMesh();
-}
-
 void EnvMapWidget::initializeGL()
 {
     initializeOpenGLFunctions();
     glClearColor(0.1f, 0.1f, 0.12f, 1.0f);
     glEnable(GL_DEPTH_TEST);
 
-    m_objProg = makeProgram(kObjVert, kObjFrag);
-    m_skyProg = makeProgram(kSkyVert, kSkyFrag);
+    m_objProg = GlProgram::create(kObjVert, kObjFrag);
 
-    m_sphere = upload(Primitives::makeSphere(1.0f, 96, 48));
-    m_cube = upload(Primitives::makeCube(0.75f));
-    m_skyCube = upload(Primitives::makeCube(1.0f)); // 天空盒只用位置属性
+    const Primitives::MeshData sphere = Primitives::makeSphere(1.0f, 96, 48);
+    m_sphere.uploadInterleaved(this, sphere.vertices.data(),
+                               int(sphere.vertices.size() / Primitives::MeshData::kStride),
+                               sphere.indices.data(), int(sphere.indices.size()));
+    const Primitives::MeshData cube = Primitives::makeCube(0.75f);
+    m_cube.uploadInterleaved(this, cube.vertices.data(),
+                             int(cube.vertices.size() / Primitives::MeshData::kStride),
+                             cube.indices.data(), int(cube.indices.size()));
+    m_skybox.initialize(this);
+
+    loadPanorama(m_panoPath);
+}
+
+void EnvMapWidget::loadPanorama(const QString& path)
+{
+    const quint64 serial = ++m_panoSerial;
+    auto image = std::make_shared<QImage>();
+    async_util::run(this,
+        [path, image] { *image = QImage(path); },
+        [this, image, serial] {
+            if (serial != m_panoSerial)
+                return; // 已被更新的全景图取代
+            makeCurrent();
+            if (m_envTex) {
+                glDeleteTextures(1, &m_envTex);
+                m_envTex = 0;
+            }
+            if (!image->isNull()) {
+                // GPU 烘焙（约几毫秒）；失败时退回 CPU 逐像素重采样
+                m_envTex = CubeMapBaker::bake(this, *image, 1024);
+                if (!m_envTex)
+                    m_envTex = TextureUtils::createCubeMapFromPanorama(this, *image, 1024);
+            }
+            doneCurrent();
+            update();
+        });
 }
 
 void EnvMapWidget::paintGL()
 {
-    if (m_envDirty) {
-        // 全景图 -> 立方体贴图（CPU 重采样 6 个面，再上传 GPU）
-        m_envDirty = false;
-        if (m_envTex) {
-            glDeleteTextures(1, &m_envTex);
-            m_envTex = 0;
-        }
-        const QImage pano(m_panoPath);
-        if (!pano.isNull())
-            m_envTex = TextureUtils::createCubeMapFromPanorama(this, pano, 1024);
-    }
-
     glEnable(GL_DEPTH_TEST);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     if (!m_envTex)
@@ -305,26 +269,17 @@ void EnvMapWidget::paintGL()
         drawObject(m_cube, cubeModel, view, proj, eye, tint);
     }
 
-    // ② 天空盒最后画（深度恒为 1，用 LEQUAL 只填补物体以外的像素）
-    QMatrix4x4 viewRot = view;
-    viewRot.setColumn(3, QVector4D(0, 0, 0, 1));
-    glDepthFunc(GL_LEQUAL);
-    m_skyProg->bind();
-    m_skyProg->setUniformValue("uProj", proj);
-    m_skyProg->setUniformValue("uViewRot", viewRot);
-    m_skyProg->setUniformValue("uEnv", 0);
-    glBindVertexArray(m_skyCube.vao);
-    glDrawElements(GL_TRIANGLES, m_skyCube.count, GL_UNSIGNED_INT, nullptr);
-    glBindVertexArray(0);
-    m_skyProg->release();
-    glDepthFunc(GL_LESS);
+    // ② 天空盒最后画（深度恒为 1，只填补物体以外的像素）
+    m_skybox.draw(this, proj, view, m_envTex);
 
     glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
 }
 
-void EnvMapWidget::drawObject(const GpuMesh& g, const QMatrix4x4& model, const QMatrix4x4& view,
+void EnvMapWidget::drawObject(GlMesh& mesh, const QMatrix4x4& model, const QMatrix4x4& view,
                               const QMatrix4x4& proj, const QVector3D& eye, const QVector3D& tint)
 {
+    if (!m_objProg)
+        return;
     m_objProg->bind();
     m_objProg->setUniformValue("uModel", model);
     m_objProg->setUniformValue("uViewProj", proj * view);
@@ -334,9 +289,9 @@ void EnvMapWidget::drawObject(const GpuMesh& g, const QMatrix4x4& model, const Q
     m_objProg->setUniformValue("uEta", 1.0f / 1.52f);
     m_objProg->setUniformValue("uTint", tint);
     m_objProg->setUniformValue("uEnv", 0);
-    glBindVertexArray(g.vao);
-    glDrawElements(GL_TRIANGLES, g.count, GL_UNSIGNED_INT, nullptr);
-    glBindVertexArray(0);
+    mesh.bind();
+    mesh.draw(this, GL_TRIANGLES);
+    mesh.release(this);
     m_objProg->release();
 }
 
@@ -345,6 +300,19 @@ QVector3D EnvMapWidget::eyePosition() const
     const float y = qDegreesToRadians(m_yaw);
     const float p = qDegreesToRadians(m_pitch);
     return QVector3D(qCos(p) * qSin(y), qSin(p), qCos(p) * qCos(y)) * m_distance;
+}
+
+void EnvMapWidget::showEvent(QShowEvent* e)
+{
+    m_timer.start();
+    m_clock.start();
+    QOpenGLWidget::showEvent(e);
+}
+
+void EnvMapWidget::hideEvent(QHideEvent* e)
+{
+    m_timer.stop();
+    QOpenGLWidget::hideEvent(e);
 }
 
 // ============================================================

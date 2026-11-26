@@ -1,22 +1,28 @@
 #pragma once
 
-#include <QOpenGLWidget>
-#include <QOpenGLFunctions_3_3_Core>
-#include <QMatrix4x4>
-#include <QVector3D>
-#include <QPoint>
 #include <QImage>
+#include <QMatrix4x4>
+#include <QOpenGLFunctions_3_3_Core>
+#include <QOpenGLWidget>
+#include <QPoint>
+#include <QVector3D>
 
-#include "TextureUtils.h"
+#include <memory>
+
+#include "GlMesh.h"
+#include "Skybox.h"
+#include "TextureFilter.h"
 #include "viewer_core_global.h"
 
 class Mesh;
 class QOpenGLShaderProgram;
-class QOpenGLVertexArrayObject;
-class QOpenGLBuffer;
 
-// OpenGL 渲染后端（对应 Python 版 VTK 渲染器）。
+// OpenGL 渲染后端。
 // 插件通过 ctx->viewport 调用公共接口：显示模式、光照、纹理、纹理过滤、环境映射、相机复位。
+//
+// 职责边界：只负责"把已经准备好的资源画出来"。
+// 资源创建（网格上传、纹理生成、立方体贴图烘焙）都在 setter 里完成，
+// paintGL 里不再做任何重活，避免首帧卡顿和状态分支。
 class VIEWER_CORE_EXPORT GLViewport : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core
 {
     Q_OBJECT
@@ -38,6 +44,7 @@ public:
 
     // ---------- 纹理 ----------
     void setTextureImage(const QImage& image); // 空图等价于 clearTexture()
+    void setTextureFromPath(const QString& path); // 后台线程解码，GUI 线程上传
     void clearTexture();
     bool hasTexture() const { return m_textureEnabled; }
 
@@ -52,8 +59,9 @@ public:
     bool mipmapLevelTint() const { return m_mipTint; }
 
     // ---------- 环境映射（envmap 插件使用） ----------
-    // 传入等距柱状全景图（2:1），内部转换为立方体贴图；空图表示关闭环境映射
+    // 传入等距柱状全景图（2:1），内部烘焙为立方体贴图；空图表示关闭环境映射
     void setEnvironmentMap(const QImage& panorama);
+    void setEnvironmentMapFromPath(const QString& path); // 后台解码 + GPU 烘焙
     bool hasEnvironmentMap() const { return m_envEnabled; }
     void setSkyboxVisible(bool on);             // 是否把全景图画成背景天空盒
     bool skyboxVisible() const { return m_skyboxVisible; }
@@ -77,27 +85,18 @@ private:
     void uploadMesh();
     void rebuildTexture();
     void rebuildEnvironment();
-    void drawSkybox(const QMatrix4x4& proj, const QMatrix4x4& view);
     void drawMesh(const QMatrix4x4& projView);
     void drawAxes(const QMatrix4x4& projView);
     QVector3D eyePosition() const;
 
     Mesh* m_mesh = nullptr;
     bool m_meshDirty = false;
-    int m_indexCount = 0;
 
-    QOpenGLShaderProgram* m_meshProg = nullptr;
-    QOpenGLShaderProgram* m_axesProg = nullptr;
-    QOpenGLShaderProgram* m_skyProg = nullptr;
-    QOpenGLVertexArrayObject* m_vao = nullptr;
-    QOpenGLBuffer* m_posVbo = nullptr;
-    QOpenGLBuffer* m_nrmVbo = nullptr;
-    QOpenGLBuffer* m_uvVbo = nullptr;
-    QOpenGLBuffer* m_ibo = nullptr;
-    QOpenGLVertexArrayObject* m_axesVao = nullptr;
-    QOpenGLBuffer* m_axesVbo = nullptr;
-    QOpenGLVertexArrayObject* m_skyVao = nullptr;
-    QOpenGLBuffer* m_skyVbo = nullptr;
+    std::unique_ptr<QOpenGLShaderProgram> m_meshProg;
+    std::unique_ptr<QOpenGLShaderProgram> m_axesProg;
+    GlMesh m_meshGpu;
+    GlMesh m_axes;
+    Skybox m_skybox;
 
     // 2D 纹理
     GLuint m_texture = 0;
@@ -107,6 +106,7 @@ private:
     TextureUtils::Filter m_filter = TextureUtils::Filter::LinearMipmapLinear;
     float m_tiling = 1.0f;
     bool m_mipTint = false;
+    quint64 m_textureSerial = 0;   // 丢弃过期的异步解码结果
 
     // 环境映射
     GLuint m_envTexture = 0;
@@ -115,6 +115,7 @@ private:
     bool m_envEnabled = false;
     bool m_skyboxVisible = true;
     float m_reflectivity = 0.6f;
+    quint64 m_envSerial = 0;
 
     RenderMode m_renderMode = Surface;
     bool m_lighting = true;

@@ -106,15 +106,25 @@ void MipmapPlugin::onModelLoaded()
 void MipmapPlugin::loadDemoGround()
 {
     const QString path = ViewerContext::dataPath(QStringLiteral("obj/demo/ground_plane.obj"));
-    if (!QFileInfo::exists(path) || !m_ctx->loadModel(path)) {
+    if (!QFileInfo::exists(path)) {
         m_ctx->appendInfo(QStringLiteral("[mipmap] 找不到演示地面：%1").arg(path));
         return;
     }
-    m_ctx->viewport->setTextureImage(TextureUtils::makeCheckerboard());
-    m_tilingSlider->setValue(24);   // 触发 valueChanged -> setTextureTiling
-    // 低机位掠射视角：近处纹素被放大、远处被大幅缩小，最能体现各过滤方式差异
-    m_ctx->viewport->setCameraOrbit(0.0f, 7.0f, 25.0f, QVector3D(0.0f, 0.0f, 70.0f));
-    m_ctx->appendInfo(QStringLiteral("[mipmap] 演示地面已加载：拖动视角放低到掠射角，再切换过滤方式对比远处效果"));
+    // OBJ 在后台线程解析；setMesh 会重置相机，所以贴图/平铺/机位必须等
+    // 加载完成的回调里再设置，否则会被 resetCamera() 覆盖掉。
+    QPointer<MipmapPlugin> guard(this);
+    if (!m_ctx->loadModel(path, [guard](bool ok) {
+            if (!guard || !ok)
+                return;
+            guard->m_ctx->viewport->setTextureImage(TextureUtils::makeCheckerboard());
+            guard->m_tilingSlider->setValue(24);   // 触发 valueChanged -> setTextureTiling
+            // 低机位掠射视角：近处纹素被放大、远处被大幅缩小，最能体现各过滤方式差异
+            guard->m_ctx->viewport->setCameraOrbit(0.0f, 7.0f, 25.0f, QVector3D(0.0f, 0.0f, 70.0f));
+            guard->m_ctx->appendInfo(QStringLiteral(
+                "[mipmap] 演示地面已加载：拖动视角放低到掠射角，再切换过滤方式对比远处效果"));
+        })) {
+        m_ctx->appendInfo(QStringLiteral("[mipmap] 无法加载演示地面：%1").arg(path));
+    }
 }
 
 void MipmapPlugin::openCorridor()

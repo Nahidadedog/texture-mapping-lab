@@ -9,7 +9,10 @@
 #include <QTimer>
 #include <QVector3D>
 
-#include "TextureUtils.h"
+#include <memory>
+
+#include "GlMesh.h"
+#include "TextureFilter.h"
 
 class QLabel;
 class QOpenGLShaderProgram;
@@ -50,6 +53,8 @@ protected:
     void initializeGL() override;
     void paintGL() override;
 
+    void showEvent(QShowEvent* e) override;
+    void hideEvent(QHideEvent* e) override;
     void keyPressEvent(QKeyEvent* e) override;
     void keyReleaseEvent(QKeyEvent* e) override;
     void mousePressEvent(QMouseEvent* e) override;
@@ -73,8 +78,8 @@ private:
     static constexpr float kTile = 2.5f;       // 一张纹理覆盖的世界尺寸
     static constexpr float kEyeHeight = 2.5f;  // 视点高度
 
-    QOpenGLShaderProgram* m_prog = nullptr;
-    GLuint m_vao = 0, m_vbo = 0, m_ibo = 0;
+    std::unique_ptr<QOpenGLShaderProgram> m_prog;
+    GlMesh m_geometry;
 
     // 每个面的纹理对象与路径（墙面左右共用一张）
     GLuint m_tex[SurfaceCount] = {0, 0, 0};

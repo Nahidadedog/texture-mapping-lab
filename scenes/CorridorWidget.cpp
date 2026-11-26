@@ -12,12 +12,15 @@
 #include <QWheelEvent>
 #include <QtMath>
 
+#include "GlProgram.h"
 #include "Primitives.h"
+#include "TextureUtils.h"
 
 namespace {
 
 // 走廊着色器：只做纹理采样 + 随距离轻微变暗（让走廊尽头自然过渡到黑色）。
 // 不加光照，避免光照变化干扰对纹理过滤效果的观察。
+// vUv 的 v 在这里翻转：QImage 原点在左上角，GL 纹理 t=0 在底部。
 const char* kVert = R"GLSL(
 #version 330 core
 layout(location = 0) in vec3 aPos;
@@ -28,7 +31,7 @@ out vec2 vUv;
 out float vDist;
 void main()
 {
-    vUv = aUv;
+    vUv = vec2(aUv.x, 1.0 - aUv.y);
     vDist = distance(aPos, uEye);
     gl_Position = uMvp * vec4(aPos, 1.0);
 }
@@ -84,10 +87,10 @@ CorridorWidget::CorridorWidget(QWidget* parent) : QOpenGLWidget(parent)
         "font-family:'Microsoft YaHei';font-size:13px;}"));
     m_hud->move(10, 10);
 
-    // 约 60 帧/秒的定时器：处理按住不放的连续移动和自动漫游
+    // 约 60 帧/秒的定时器：处理按住不放的连续移动和自动漫游。
+    // 只在可见时运行，窗口隐藏后不再空转占用 CPU/GPU。
     m_timer.setInterval(16);
     connect(&m_timer, &QTimer::timeout, this, &CorridorWidget::tick);
-    m_timer.start();
     m_clock.start();
 
     resetView();
@@ -99,10 +102,8 @@ CorridorWidget::~CorridorWidget()
     makeCurrent();
     for (GLuint& t : m_tex)
         if (t) glDeleteTextures(1, &t);
-    if (m_ibo) glDeleteBuffers(1, &m_ibo);
-    if (m_vbo) glDeleteBuffers(1, &m_vbo);
-    if (m_vao) glDeleteVertexArrays(1, &m_vao);
-    delete m_prog;
+    m_geometry.destroy();
+    m_prog.reset();
     doneCurrent();
 }
 
@@ -150,7 +151,13 @@ void CorridorWidget::setFilter(TextureUtils::Filter f)
 void CorridorWidget::setSurfaceTexture(Surface s, const QString& path)
 {
     m_texPath[s] = path;
-    m_texDirty[s] = true;
+    if (isValid()) {
+        makeCurrent();
+        rebuildTexture(s);
+        doneCurrent();
+    } else {
+        m_texDirty[s] = true;
+    }
     updateHud();
     update();
 }
@@ -161,8 +168,15 @@ void CorridorWidget::setMipmapTint(bool on)
         return;
     m_mipTint = on;
     // 着色版 mipmap 链与原图不同，需要重建全部纹理
-    for (bool& d : m_texDirty)
-        d = true;
+    if (isValid()) {
+        makeCurrent();
+        for (int s = 0; s < SurfaceCount; ++s)
+            rebuildTexture(Surface(s));
+        doneCurrent();
+    } else {
+        for (bool& d : m_texDirty)
+            d = true;
+    }
     updateHud();
     update();
 }
@@ -191,12 +205,13 @@ void CorridorWidget::initializeGL()
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f); // 黑色背景
     glEnable(GL_DEPTH_TEST);
 
-    m_prog = new QOpenGLShaderProgram;
-    m_prog->addShaderFromSourceCode(QOpenGLShader::Vertex, kVert);
-    m_prog->addShaderFromSourceCode(QOpenGLShader::Fragment, kFrag);
-    m_prog->link();
-
+    m_prog = GlProgram::create(kVert, kFrag);
     buildGeometry();
+
+    // setter 在 initializeGL 之前攒下的纹理，这里补建
+    for (int s = 0; s < SurfaceCount; ++s)
+        if (m_texDirty[s])
+            rebuildTexture(Surface(s));
 }
 
 void CorridorWidget::buildGeometry()
@@ -227,21 +242,12 @@ void CorridorWidget::buildGeometry()
             idx.push_back(base + i);
     }
 
-    glGenVertexArrays(1, &m_vao);
-    glBindVertexArray(m_vao);
-    glGenBuffers(1, &m_vbo);
-    glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
-    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(verts.size() * sizeof(float)), verts.data(), GL_STATIC_DRAW);
-    glGenBuffers(1, &m_ibo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(idx.size() * sizeof(unsigned)), idx.data(), GL_STATIC_DRAW);
-
-    const GLsizei stride = Primitives::MeshData::kStride * sizeof(float);
-    glEnableVertexAttribArray(0); // 位置
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
-    glEnableVertexAttribArray(2); // 纹理坐标
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
-    glBindVertexArray(0);
+    constexpr int stride = Primitives::MeshData::kStride * int(sizeof(float));
+    m_geometry.uploadCustom(this, verts.data(), int(verts.size() / Primitives::MeshData::kStride),
+                            {{0, 3, stride, 0},          // 位置
+                             {1, 3, stride, 3 * int(sizeof(float))}, // 法线（当前着色器未使用）
+                             {2, 2, stride, 6 * int(sizeof(float))}},// 纹理坐标
+                            idx.data(), int(idx.size()));
 }
 
 void CorridorWidget::rebuildTexture(Surface s)
@@ -257,7 +263,7 @@ void CorridorWidget::rebuildTexture(Surface s)
     if (img.isNull())
         img = TextureUtils::makeCheckerboard(512, 32); // 路径为空或读取失败时用棋盘格
 
-    // 手动生成整条 mipmap 链并上传，再设置当前选择的过滤方式
+    // 常规情况由 GPU 生成 mipmap；只有"层级着色"调试模式才走 CPU 链
     m_tex[s] = TextureUtils::createTexture2D(this, img, m_mipTint);
     glBindTexture(GL_TEXTURE_2D, m_tex[s]);
     TextureUtils::applyFilter(this, GL_TEXTURE_2D, m_filter);
@@ -266,10 +272,6 @@ void CorridorWidget::rebuildTexture(Surface s)
 
 void CorridorWidget::paintGL()
 {
-    for (int s = 0; s < SurfaceCount; ++s)
-        if (m_texDirty[s])
-            rebuildTexture(Surface(s));
-
     glEnable(GL_DEPTH_TEST);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -284,7 +286,7 @@ void CorridorWidget::paintGL()
     m_prog->setUniformValue("uFadeDist", kLength);
     m_prog->setUniformValue("uTex", 0);
     glActiveTexture(GL_TEXTURE0);
-    glBindVertexArray(m_vao);
+    m_geometry.bind();
 
     // 每个矩形绑定各自的纹理后绘制
     const int surfaceOf[QuadCount] = {Wall, Wall, Floor, Ceiling, -1, -1};
@@ -293,13 +295,25 @@ void CorridorWidget::paintGL()
         m_prog->setUniformValue("uUseTex", s >= 0);
         m_prog->setUniformValue("uColor", QVector3D(0, 0, 0));
         glBindTexture(GL_TEXTURE_2D, s >= 0 ? m_tex[s] : 0);
-        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT,
-                       reinterpret_cast<void*>(q * 6 * sizeof(unsigned int)));
+        m_geometry.drawRange(this, GL_TRIANGLES, q * 6, 6);
     }
 
-    glBindVertexArray(0);
+    m_geometry.release(this);
     glBindTexture(GL_TEXTURE_2D, 0);
     m_prog->release();
+}
+
+void CorridorWidget::showEvent(QShowEvent* e)
+{
+    m_timer.start();
+    m_clock.start();
+    QOpenGLWidget::showEvent(e);
+}
+
+void CorridorWidget::hideEvent(QHideEvent* e)
+{
+    m_timer.stop();
+    QOpenGLWidget::hideEvent(e);
 }
 
 // ============================================================

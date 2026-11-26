@@ -6,6 +6,11 @@
 #include <QString>
 #include <QTimer>
 
+#include <memory>
+
+#include "GlMesh.h"
+#include "Skybox.h"
+
 class QLabel;
 class QOpenGLShaderProgram;
 
@@ -40,6 +45,8 @@ protected:
     void initializeGL() override;
     void paintGL() override;
 
+    void showEvent(QShowEvent* e) override;
+    void hideEvent(QHideEvent* e) override;
     void keyPressEvent(QKeyEvent* e) override;
     void mousePressEvent(QMouseEvent* e) override;
     void mouseReleaseEvent(QMouseEvent* e) override;
@@ -48,21 +55,20 @@ protected:
     void contextMenuEvent(QContextMenuEvent* e) override;
 
 private:
-    struct GpuMesh { GLuint vao = 0, vbo = 0, ibo = 0; GLsizei count = 0; };
-    template <typename MeshT> GpuMesh upload(const MeshT& m);
-    void destroy(GpuMesh& g);
-    void drawObject(const GpuMesh& g, const QMatrix4x4& model, const QMatrix4x4& view,
+    void loadPanorama(const QString& path); // 后台解码 + GPU 烘焙立方体贴图
+    void drawObject(GlMesh& mesh, const QMatrix4x4& model, const QMatrix4x4& view,
                     const QMatrix4x4& proj, const QVector3D& eye, const QVector3D& tint);
     void updateHud();
     QVector3D eyePosition() const;
 
-    QOpenGLShaderProgram* m_objProg = nullptr;
-    QOpenGLShaderProgram* m_skyProg = nullptr;
-    GpuMesh m_sphere, m_cube, m_skyCube;
+    std::unique_ptr<QOpenGLShaderProgram> m_objProg;
+    GlMesh m_sphere;
+    GlMesh m_cube;
+    Skybox m_skybox;
 
     GLuint m_envTex = 0;
     QString m_panoPath;
-    bool m_envDirty = true;
+    quint64 m_panoSerial = 0; // 丢弃过期的全景图解码结果
 
     bool m_showCube = true;
     bool m_spinCube = true;

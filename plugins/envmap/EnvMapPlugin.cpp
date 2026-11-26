@@ -1,14 +1,13 @@
 #include "EnvMapPlugin.h"
 
-#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
-#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QLabel>
+#include <QPointer>
 #include <QPushButton>
 #include <QSlider>
 #include <QVBoxLayout>
@@ -89,32 +88,30 @@ void EnvMapPlugin::applyEnvironment()
         return;
     }
     const QString path = m_panoPaths.value(m_panoCombo->currentIndex());
-    QElapsedTimer t;
-    t.start();
-    QApplication::setOverrideCursor(Qt::WaitCursor);   // 4K 全景解码需要几百毫秒
-    const QImage pano(path);
-    QApplication::restoreOverrideCursor();
-    if (pano.isNull()) {
-        m_ctx->appendInfo(QStringLiteral("[envmap] 全景图读取失败：%1").arg(path));
-        return;
-    }
-    m_ctx->viewport->setEnvironmentMap(pano);   // 下一帧在 GL 线程中转成立方体贴图
-    m_ctx->appendInfo(QStringLiteral("[envmap] 环境贴图 %1（%2×%3，解码 %4 ms）")
-                          .arg(QFileInfo(path).fileName())
-                          .arg(pano.width()).arg(pano.height()).arg(t.elapsed()));
+    // 后台线程解码 + GPU 烘焙立方体贴图：4K 全景图不再卡住界面
+    m_ctx->viewport->setEnvironmentMapFromPath(path);
+    m_ctx->appendInfo(QStringLiteral("[envmap] 正在加载全景图：%1").arg(QFileInfo(path).fileName()));
 }
 
 void EnvMapPlugin::loadDemoSphere()
 {
     const QString path = ViewerContext::dataPath(QStringLiteral("obj/demo/smooth_sphere.obj"));
-    if (!QFileInfo::exists(path) || !m_ctx->loadModel(path)) {
+    if (!QFileInfo::exists(path)) {
         m_ctx->appendInfo(QStringLiteral("[envmap] 找不到演示球体：%1").arg(path));
         return;
     }
-    m_ctx->viewport->clearTexture();            // 纯反射更容易看清环境
-    if (!m_enableCheck->isChecked() && m_enableCheck->isEnabled())
-        m_enableCheck->setChecked(true);        // 触发 applyEnvironment
-    m_reflSlider->setValue(90);
+    // 与 loadDemoGround 同理：模型加载完成后再清空纹理、开启环境映射
+    QPointer<EnvMapPlugin> guard(this);
+    if (!m_ctx->loadModel(path, [guard](bool ok) {
+            if (!guard || !ok)
+                return;
+            guard->m_ctx->viewport->clearTexture();            // 纯反射更容易看清环境
+            if (!guard->m_enableCheck->isChecked() && guard->m_enableCheck->isEnabled())
+                guard->m_enableCheck->setChecked(true);            // 触发 applyEnvironment
+            guard->m_reflSlider->setValue(90);
+        })) {
+        m_ctx->appendInfo(QStringLiteral("[envmap] 无法加载演示球体：%1").arg(path));
+    }
 }
 
 void EnvMapPlugin::openEnvDemo()

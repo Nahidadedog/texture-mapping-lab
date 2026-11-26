@@ -1,18 +1,16 @@
 #pragma once
 
-#include <vector>
-
 #include <QString>
 #include <QVector3D>
 
-#include "viewer_core_global.h"
+#include <vector>
 
-// 网格数据：从 OBJ 文件加载，向渲染后端提供位置/法线/纹理坐标/索引。
-// OBJ 缺少法线时自动按面累积计算，缺少纹理坐标时自动生成柱面坐标。
-class VIEWER_CORE_EXPORT Mesh
+// 基线解析器：原样拷贝自重构前的 core/Mesh.cpp（master 分支），只改了类名、
+// 去掉导出宏。只用于 tools/bench 里的新旧对比，不参与程序本身。
+class LegacyMesh
 {
 public:
-    Mesh() = default;
+    LegacyMesh() = default;
 
     bool loadFromObj(const QString& path, QString* errorMessage = nullptr);
 

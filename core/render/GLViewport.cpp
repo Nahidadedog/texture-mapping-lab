@@ -1,18 +1,24 @@
 #include "GLViewport.h"
 
 #include <QMouseEvent>
-#include <QWheelEvent>
 #include <QOpenGLShaderProgram>
-#include <QOpenGLVertexArrayObject>
-#include <QOpenGLBuffer>
+#include <QWheelEvent>
 #include <QtMath>
 
+#include <memory>
+
+#include "CubeMapBaker.h"
+#include "GlProgram.h"
 #include "Mesh.h"
+#include "TextureUtils.h"
+#include "Async.h"
 
 namespace {
 
 // ---------------- 模型着色器 ----------------
 // uTiling：纹理坐标缩放倍数（>1 时纹理重复平铺，便于观察 mipmap 的缩小过滤效果）
+// 纹理坐标的 v 在这里翻转（QImage 原点在左上角，GL 纹理 t=0 在底部），
+// 这样就不必像旧实现那样在上传前 mirrored() 整图拷贝一次。
 const char* kMeshVert = R"GLSL(
 #version 330 core
 layout(location = 0) in vec3 aPos;
@@ -27,7 +33,7 @@ void main()
 {
     vNormal = aNormal;
     vWorldPos = aPos;
-    vUv = aUv * uTiling;
+    vUv = vec2(aUv.x * uTiling, 1.0 - aUv.y * uTiling);
     gl_Position = uMvp * vec4(aPos, 1.0);
 }
 )GLSL";
@@ -97,48 +103,12 @@ out vec4 fragColor;
 void main() { fragColor = vec4(vColor, 1.0); }
 )GLSL";
 
-// ---------------- 天空盒着色器 ----------------
-// 去掉平移的视图矩阵让天空盒始终包围相机；xyww 使深度恒为 1（最远处）
-const char* kSkyVert = R"GLSL(
-#version 330 core
-layout(location = 0) in vec3 aPos;
-uniform mat4 uProj;
-uniform mat4 uViewRot;
-out vec3 vDir;
-void main()
-{
-    vDir = aPos;
-    vec4 p = uProj * uViewRot * vec4(aPos, 1.0);
-    gl_Position = p.xyww;
-}
-)GLSL";
-
-const char* kSkyFrag = R"GLSL(
-#version 330 core
-in vec3 vDir;
-uniform samplerCube uEnv;
-out vec4 fragColor;
-void main() { fragColor = vec4(texture(uEnv, vDir).rgb, 1.0); }
-)GLSL";
-
-// 单位立方体 36 个顶点（天空盒）
-const float kSkyCube[] = {
-    -1,  1, -1,  -1, -1, -1,   1, -1, -1,   1, -1, -1,   1,  1, -1,  -1,  1, -1,
-    -1, -1,  1,  -1, -1, -1,  -1,  1, -1,  -1,  1, -1,  -1,  1,  1,  -1, -1,  1,
-     1, -1, -1,   1, -1,  1,   1,  1,  1,   1,  1,  1,   1,  1, -1,   1, -1, -1,
-    -1, -1,  1,  -1,  1,  1,   1,  1,  1,   1,  1,  1,   1, -1,  1,  -1, -1,  1,
-    -1,  1, -1,   1,  1, -1,   1,  1,  1,   1,  1,  1,  -1,  1,  1,  -1,  1, -1,
-    -1, -1, -1,  -1, -1,  1,   1, -1, -1,   1, -1, -1,  -1, -1,  1,   1, -1,  1,
+// 单位坐标轴线段：位置(3) + 颜色(3)
+constexpr float kAxes[] = {
+    0, 0, 0,  1, 0, 0,   1, 0, 0,  1, 0, 0, // X 红
+    0, 0, 0,  0, 1, 0,   0, 1, 0,  0, 1, 0, // Y 绿
+    0, 0, 0,  0, 0, 1,   0, 0, 1,  0, 0, 1, // Z 蓝
 };
-
-QOpenGLShaderProgram* makeProgram(const char* vertSrc, const char* fragSrc)
-{
-    auto* prog = new QOpenGLShaderProgram;
-    prog->addShaderFromSourceCode(QOpenGLShader::Vertex, vertSrc);
-    prog->addShaderFromSourceCode(QOpenGLShader::Fragment, fragSrc);
-    prog->link();
-    return prog;
-}
 
 } // namespace
 
@@ -150,22 +120,30 @@ GLViewport::GLViewport(QWidget* parent) : QOpenGLWidget(parent)
 GLViewport::~GLViewport()
 {
     makeCurrent();
-    if (m_texture) glDeleteTextures(1, &m_texture);
-    if (m_envTexture) glDeleteTextures(1, &m_envTexture);
-    delete m_ibo; delete m_uvVbo; delete m_nrmVbo; delete m_posVbo;
-    delete m_vao;
-    delete m_axesVbo; delete m_axesVao;
-    delete m_skyVbo; delete m_skyVao;
-    delete m_meshProg; delete m_axesProg; delete m_skyProg;
+    if (m_texture)
+        glDeleteTextures(1, &m_texture);
+    if (m_envTexture)
+        glDeleteTextures(1, &m_envTexture);
+    // 必须在上下文还 current 时释放，成员析构时上下文已经没了
+    m_meshGpu.destroy();
+    m_axes.destroy();
+    m_skybox.destroy();
+    m_meshProg.reset();
+    m_axesProg.reset();
     doneCurrent();
 }
 
 void GLViewport::setMesh(Mesh* mesh)
 {
     m_mesh = mesh;
-    m_meshDirty = true;
+    if (isValid()) {
+        makeCurrent();
+        uploadMesh();
+        doneCurrent();
+    } else {
+        m_meshDirty = true;
+    }
     resetCamera();
-    update();
 }
 
 void GLViewport::setRenderMode(RenderMode mode)
@@ -192,8 +170,27 @@ void GLViewport::setTextureImage(const QImage& image)
 {
     m_pendingTexture = image;
     m_textureEnabled = !image.isNull();
-    m_textureDirty = true;
+    if (isValid()) {
+        makeCurrent();
+        rebuildTexture();
+        doneCurrent();
+    } else {
+        m_textureDirty = true;
+    }
     update();
+}
+
+void GLViewport::setTextureFromPath(const QString& path)
+{
+    const quint64 serial = ++m_textureSerial;
+    auto image = std::make_shared<QImage>();
+    async_util::run(this,
+        [path, image] { *image = QImage(path); },
+        [this, image, serial] {
+            if (serial != m_textureSerial)
+                return; // 已被更新的选择取代
+            setTextureImage(*image);
+        });
 }
 
 void GLViewport::clearTexture()
@@ -228,7 +225,7 @@ void GLViewport::setMipmapLevelTint(bool on)
     m_mipTint = on;
     // 着色版与原版 mipmap 链内容不同，需要重新生成纹理
     if (m_textureEnabled)
-        m_textureDirty = true;
+        setTextureImage(m_pendingTexture);
     update();
 }
 
@@ -236,8 +233,27 @@ void GLViewport::setEnvironmentMap(const QImage& panorama)
 {
     m_pendingEnv = panorama;
     m_envEnabled = !panorama.isNull();
-    m_envDirty = true;
+    if (isValid()) {
+        makeCurrent();
+        rebuildEnvironment();
+        doneCurrent();
+    } else {
+        m_envDirty = true;
+    }
     update();
+}
+
+void GLViewport::setEnvironmentMapFromPath(const QString& path)
+{
+    const quint64 serial = ++m_envSerial;
+    auto image = std::make_shared<QImage>();
+    async_util::run(this,
+        [path, image] { *image = QImage(path); },
+        [this, image, serial] {
+            if (serial != m_envSerial)
+                return;
+            setEnvironmentMap(*image);
+        });
 }
 
 void GLViewport::setSkyboxVisible(bool on)
@@ -274,48 +290,30 @@ void GLViewport::initializeGL()
     glClearColor(0.15f, 0.15f, 0.17f, 1.0f);
     glEnable(GL_DEPTH_TEST);
 
-    m_meshProg = makeProgram(kMeshVert, kMeshFrag);
-    m_axesProg = makeProgram(kAxesVert, kAxesFrag);
-    m_skyProg = makeProgram(kSkyVert, kSkyFrag);
+    m_meshProg = GlProgram::create(kMeshVert, kMeshFrag);
+    m_axesProg = GlProgram::create(kAxesVert, kAxesFrag);
 
-    m_vao = new QOpenGLVertexArrayObject;
-    m_vao->create();
-    m_posVbo = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer); m_posVbo->create();
-    m_nrmVbo = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer); m_nrmVbo->create();
-    m_uvVbo  = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer); m_uvVbo->create();
-    m_ibo    = new QOpenGLBuffer(QOpenGLBuffer::IndexBuffer);  m_ibo->create();
+    // 采样器单元链接后设一次即可，不必每帧重复
+    if (m_meshProg) {
+        m_meshProg->bind();
+        m_meshProg->setUniformValue("uTex", 0);
+        m_meshProg->setUniformValue("uEnv", 1);
+        m_meshProg->release();
+    }
 
-    // 单位坐标轴线段：位置 + 颜色
-    const float axes[] = {
-        0, 0, 0,  1, 0, 0,   1, 0, 0,  1, 0, 0, // X 红
-        0, 0, 0,  0, 1, 0,   0, 1, 0,  0, 1, 0, // Y 绿
-        0, 0, 0,  0, 0, 1,   0, 0, 1,  0, 0, 1, // Z 蓝
-    };
-    m_axesVao = new QOpenGLVertexArrayObject;
-    m_axesVao->create();
-    m_axesVao->bind();
-    m_axesVbo = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer);
-    m_axesVbo->create();
-    m_axesVbo->bind();
-    m_axesVbo->allocate(axes, sizeof(axes));
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float),
-                          reinterpret_cast<void*>(3 * sizeof(float)));
-    m_axesVao->release();
+    constexpr int axesStride = 6 * int(sizeof(float));
+    m_axes.uploadCustom(this, kAxes, 6,
+                        {{0, 3, axesStride, 0}, {1, 3, axesStride, 3 * int(sizeof(float))}});
 
-    // 天空盒立方体
-    m_skyVao = new QOpenGLVertexArrayObject;
-    m_skyVao->create();
-    m_skyVao->bind();
-    m_skyVbo = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer);
-    m_skyVbo->create();
-    m_skyVbo->bind();
-    m_skyVbo->allocate(kSkyCube, sizeof(kSkyCube));
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
-    m_skyVao->release();
+    m_skybox.initialize(this);
+
+    // 把 setter 在 initializeGL 之前攒下的资源补建出来
+    if (m_meshDirty)
+        uploadMesh();
+    if (m_textureDirty)
+        rebuildTexture();
+    if (m_envDirty)
+        rebuildEnvironment();
 }
 
 void GLViewport::resizeGL(int, int)
@@ -327,14 +325,7 @@ void GLViewport::paintGL()
 {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    if (m_meshDirty)
-        uploadMesh();
-    if (m_textureDirty)
-        rebuildTexture();
-    if (m_envDirty)
-        rebuildEnvironment();
-
-    const bool hasMesh = m_mesh && m_indexCount > 0;
+    const bool hasMesh = m_mesh && m_meshGpu.isValid() && m_meshProg;
     const bool drawSky = m_envEnabled && m_envTexture && m_skyboxVisible;
     if (!hasMesh && !drawSky)
         return;
@@ -354,43 +345,23 @@ void GLViewport::paintGL()
     }
     // 天空盒最后画：深度恒为 1，只填充模型没有覆盖的像素，节省片元计算
     if (drawSky)
-        drawSkybox(proj, view);
+        m_skybox.draw(this, proj, view, m_envTexture);
 }
 
 void GLViewport::uploadMesh()
 {
     m_meshDirty = false;
     if (!m_mesh) {
-        m_indexCount = 0;
+        m_meshGpu.destroy();
         return;
     }
-
-    m_vao->bind();
-
-    m_posVbo->bind();
-    m_posVbo->allocate(m_mesh->positions().data(),
-                       static_cast<int>(m_mesh->positions().size() * sizeof(float)));
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-    m_nrmVbo->bind();
-    m_nrmVbo->allocate(m_mesh->normals().data(),
-                       static_cast<int>(m_mesh->normals().size() * sizeof(float)));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-    m_uvVbo->bind();
-    m_uvVbo->allocate(m_mesh->texCoords().data(),
-                      static_cast<int>(m_mesh->texCoords().size() * sizeof(float)));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-    m_ibo->bind();
-    m_ibo->allocate(m_mesh->indices().data(),
-                    static_cast<int>(m_mesh->indices().size() * sizeof(unsigned int)));
-    m_indexCount = static_cast<int>(m_mesh->indices().size());
-
-    m_vao->release();
+    m_meshGpu.upload(this,
+                     m_mesh->positions().data(),
+                     m_mesh->normals().data(),
+                     m_mesh->texCoords().data(),
+                     m_mesh->indices().data(),
+                     int(m_mesh->indices().size()),
+                     m_mesh->vertexCount());
 }
 
 void GLViewport::rebuildTexture()
@@ -402,7 +373,7 @@ void GLViewport::rebuildTexture()
     }
     if (!m_textureEnabled || m_pendingTexture.isNull())
         return;
-    // 手动构建并上传整条 mipmap 链，然后套用当前选择的过滤方式
+    // 默认交给 GPU 生成 mipmap；只有"按层着色"调试模式才走 CPU 链
     m_texture = TextureUtils::createTexture2D(this, m_pendingTexture, m_mipTint);
     if (m_texture) {
         glBindTexture(GL_TEXTURE_2D, m_texture);
@@ -418,29 +389,13 @@ void GLViewport::rebuildEnvironment()
         glDeleteTextures(1, &m_envTexture);
         m_envTexture = 0;
     }
-    if (m_envEnabled && !m_pendingEnv.isNull())
+    if (!m_envEnabled || m_pendingEnv.isNull())
+        return;
+    // GPU 烘焙：约几毫秒；失败（FBO 不可用等）时退回逐像素 CPU 重采样
+    m_envTexture = CubeMapBaker::bake(this, m_pendingEnv, 1024);
+    if (!m_envTexture)
         m_envTexture = TextureUtils::createCubeMapFromPanorama(this, m_pendingEnv, 1024);
     m_pendingEnv = QImage(); // 已上传到显存，释放内存中的大图
-}
-
-void GLViewport::drawSkybox(const QMatrix4x4& proj, const QMatrix4x4& view)
-{
-    QMatrix4x4 viewRot = view;
-    viewRot.setColumn(3, QVector4D(0, 0, 0, 1)); // 去掉平移，只保留旋转
-
-    glDepthFunc(GL_LEQUAL); // 深度恒为 1.0，需要 <= 才能通过深度测试
-    m_skyProg->bind();
-    m_skyProg->setUniformValue("uProj", proj);
-    m_skyProg->setUniformValue("uViewRot", viewRot);
-    m_skyProg->setUniformValue("uEnv", 0);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, m_envTexture);
-    m_skyVao->bind();
-    glDrawArrays(GL_TRIANGLES, 0, 36);
-    m_skyVao->release();
-    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
-    m_skyProg->release();
-    glDepthFunc(GL_LESS);
 }
 
 void GLViewport::drawMesh(const QMatrix4x4& projView)
@@ -465,18 +420,16 @@ void GLViewport::drawMesh(const QMatrix4x4& projView)
     m_meshProg->setUniformValue("uUseTexture", useTex);
     m_meshProg->setUniformValue("uUseEnv", useEnv);
     m_meshProg->setUniformValue("uReflectivity", m_reflectivity);
-    // 纹理单元 0：2D 纹理；纹理单元 1：环境立方体贴图
-    m_meshProg->setUniformValue("uTex", 0);
-    m_meshProg->setUniformValue("uEnv", 1);
 
+    // 纹理单元 0：2D 纹理；纹理单元 1：环境立方体贴图
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, useTex ? m_texture : 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_CUBE_MAP, useEnv ? m_envTexture : 0);
 
-    m_vao->bind();
-    glDrawElements(GL_TRIANGLES, m_indexCount, GL_UNSIGNED_INT, nullptr);
-    m_vao->release();
+    m_meshGpu.bind();
+    m_meshGpu.draw(this, GL_TRIANGLES);
+    m_meshGpu.release(this);
 
     glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
     glActiveTexture(GL_TEXTURE0);
@@ -489,15 +442,17 @@ void GLViewport::drawMesh(const QMatrix4x4& projView)
 
 void GLViewport::drawAxes(const QMatrix4x4& projView)
 {
+    if (!m_axesProg)
+        return;
     QMatrix4x4 model;
     model.translate(m_mesh->center());
     model.scale(m_mesh->boundingRadius());
 
     m_axesProg->bind();
     m_axesProg->setUniformValue("uMvp", projView * model);
-    m_axesVao->bind();
-    glDrawArrays(GL_LINES, 0, 6);
-    m_axesVao->release();
+    m_axes.bind();
+    m_axes.draw(this, GL_LINES);
+    m_axes.release(this);
     m_axesProg->release();
 }
 
@@ -538,7 +493,7 @@ void GLViewport::mouseMoveEvent(QMouseEvent* event)
 void GLViewport::wheelEvent(QWheelEvent* event)
 {
     const float steps = event->angleDelta().y() / 120.0f;
-    m_distance *= qPow(0.9, steps);
+    m_distance *= float(qPow(0.9, steps));
     m_distance = qBound(0.01f, m_distance, 1e6f);
     update();
     event->accept();
