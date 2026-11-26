@@ -1,7 +1,13 @@
 #include "GLViewport.h"
 
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFileInfo>
+#include <QImageReader>
 #include <QMouseEvent>
+#include <QMimeData>
 #include <QOpenGLShaderProgram>
+#include <QUrl>
 #include <QWheelEvent>
 #include <QtMath>
 
@@ -10,12 +16,14 @@
 #include "CubeMapBaker.h"
 #include "GlProgram.h"
 #include "Mesh.h"
+#include "SceneRenderer.h"
 #include "TextureUtils.h"
+#include "GltfScene.h"
 #include "Async.h"
 
 namespace {
 
-// ---------------- 模型着色器 ----------------
+// ---------------- 模型着色器（OBJ 路径） ----------------
 // uTiling：纹理坐标缩放倍数（>1 时纹理重复平铺，便于观察 mipmap 的缩小过滤效果）
 // 纹理坐标的 v 在这里翻转（QImage 原点在左上角，GL 纹理 t=0 在底部），
 // 这样就不必像旧实现那样在上传前 mirrored() 整图拷贝一次。
@@ -110,21 +118,32 @@ constexpr float kAxes[] = {
     0, 0, 0,  0, 0, 1,   0, 0, 1,  0, 0, 1, // Z 蓝
 };
 
+bool isSupportedModelFile(const QString& path)
+{
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    return suffix == QLatin1String("obj") || suffix == QLatin1String("gltf") || suffix == QLatin1String("glb");
+}
+
 } // namespace
 
 GLViewport::GLViewport(QWidget* parent) : QOpenGLWidget(parent)
 {
     setFocusPolicy(Qt::StrongFocus);
+    setAcceptDrops(true);
+    m_sceneRenderer = std::make_unique<SceneRenderer>();
 }
 
 GLViewport::~GLViewport()
 {
     makeCurrent();
+    // 叠加层（ImGui）必须赶在视口释放 GL 对象之前拆掉自己的字体纹理 / 着色器
+    emit glAboutToDestroy();
     if (m_texture)
         glDeleteTextures(1, &m_texture);
     if (m_envTexture)
         glDeleteTextures(1, &m_envTexture);
     // 必须在上下文还 current 时释放，成员析构时上下文已经没了
+    m_sceneRenderer->destroy(this);
     m_meshGpu.destroy();
     m_axes.destroy();
     m_skybox.destroy();
@@ -248,7 +267,15 @@ void GLViewport::setEnvironmentMapFromPath(const QString& path)
     const quint64 serial = ++m_envSerial;
     auto image = std::make_shared<QImage>();
     async_util::run(this,
-        [path, image] { *image = QImage(path); },
+        [path, image] {
+            // 全景图只用于烘焙 1024² 的立方体贴图，先按 4096 宽解码足够，避免 8K 图占满内存
+            QImageReader reader(path);
+            reader.setAutoTransform(true);
+            const QSize size = reader.size();
+            if (size.isValid() && size.width() > 4096)
+                reader.setScaledSize(QSize(4096, qMax(1, size.height() * 4096 / size.width())));
+            *image = reader.read();
+        },
         [this, image, serial] {
             if (serial != m_envSerial)
                 return;
@@ -270,18 +297,65 @@ void GLViewport::setReflectivity(float r)
 
 void GLViewport::resetCamera()
 {
-    m_target = m_mesh ? m_mesh->center() : QVector3D(0, 0, 0);
-    m_distance = m_mesh ? m_mesh->boundingRadius() * 3.0f : 60.0f;
+    if (m_mesh) {
+        m_camera.target = m_mesh->center();
+        m_camera.distance = m_mesh->boundingRadius() * 3.0f;
+    } else if (m_scene) {
+        m_camera.frame(m_scene->center(), m_scene->boundingRadius(),
+                       height() > 0 ? float(width()) / float(height()) : 1.0f);
+    } else {
+        m_camera.target = QVector3D(0, 0, 0);
+        m_camera.distance = 60.0f;
+    }
     update();
 }
 
 void GLViewport::setCameraOrbit(float yawDeg, float pitchDeg, float distance, const QVector3D& target)
 {
-    m_yaw = yawDeg;
-    m_pitch = qBound(-89.0f, pitchDeg, 89.0f);
-    m_distance = qBound(0.01f, distance, 1e6f);
-    m_target = target;
+    m_camera.setOrbit(yawDeg, pitchDeg, distance, target);
     update();
+}
+
+void GLViewport::frameCurrentContent()
+{
+    resetCamera();
+}
+
+int GLViewport::framebufferWidth() const
+{
+    return qRound(width() * devicePixelRatioF());
+}
+
+int GLViewport::framebufferHeight() const
+{
+    return qRound(height() * devicePixelRatioF());
+}
+
+// ---------- glTF 场景路径 ----------
+
+void GLViewport::setScene(std::shared_ptr<gltf::GltfScene> scene)
+{
+    m_scene = std::move(scene);
+    applySceneIfPending();
+    if (m_scene) {
+        // 新场景：固定一个 3/4 视角，再按包围球取景
+        m_camera.yawDeg = 35.0f;
+        m_camera.pitchDeg = 20.0f;
+        m_camera.frame(m_scene->center(), m_scene->boundingRadius(),
+                       height() > 0 ? float(width()) / float(height()) : 1.0f);
+    }
+    update();
+}
+
+void GLViewport::applySceneIfPending()
+{
+    if (isValid()) {
+        makeCurrent();
+        m_sceneRenderer->setScene(this, m_scene);
+        doneCurrent();
+    } else {
+        m_sceneDirty = true;
+    }
 }
 
 void GLViewport::initializeGL()
@@ -306,6 +380,7 @@ void GLViewport::initializeGL()
                         {{0, 3, axesStride, 0}, {1, 3, axesStride, 3 * int(sizeof(float))}});
 
     m_skybox.initialize(this);
+    m_sceneRenderer->initialize(this);
 
     // 把 setter 在 initializeGL 之前攒下的资源补建出来
     if (m_meshDirty)
@@ -314,6 +389,13 @@ void GLViewport::initializeGL()
         rebuildTexture();
     if (m_envDirty)
         rebuildEnvironment();
+    if (m_sceneDirty) {
+        m_sceneDirty = false;
+        m_sceneRenderer->setScene(this, m_scene);
+    }
+
+    // 叠加层（ImGui 编辑器）从这一刻起可以创建自己的 GL 资源
+    emit glInitialized();
 }
 
 void GLViewport::resizeGL(int, int)
@@ -323,6 +405,30 @@ void GLViewport::resizeGL(int, int)
 
 void GLViewport::paintGL()
 {
+    FrameProfiler& profiler = m_sceneRenderer->profiler();
+    profiler.beginFrame(this);
+
+    if (m_scene) {
+        m_sceneRenderer->render(this, m_camera, framebufferWidth(), framebufferHeight(),
+                                m_envEnabled ? m_envTexture : 0, m_skyboxVisible,
+                                defaultFramebufferObject());
+    } else {
+        drawLegacyScene();
+    }
+
+    {
+        FrameProfiler::ScopedCpu scope(profiler, FrameProfiler::CpuOverlay);
+        emit overlayPaint();   // ImGui 等叠加层在这里画
+    }
+    profiler.endFrame();
+}
+
+void GLViewport::drawLegacyScene()
+{
+    const unsigned int defaultFbo = defaultFramebufferObject();
+    glBindFramebuffer(GL_FRAMEBUFFER, defaultFbo);
+    glViewport(0, 0, framebufferWidth(), framebufferHeight());
+    glClearColor(0.15f, 0.15f, 0.17f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     const bool hasMesh = m_mesh && m_meshGpu.isValid() && m_meshProg;
@@ -331,12 +437,11 @@ void GLViewport::paintGL()
         return;
 
     const float radius = hasMesh ? m_mesh->boundingRadius() : 1.0f;
-    QMatrix4x4 proj;
-    const float aspect = height() > 0 ? float(width()) / float(height()) : 1.0f;
-    proj.perspective(45.0f, aspect, m_distance / 100.0f, m_distance * 100.0f + radius * 4.0f);
-
-    QMatrix4x4 view;
-    view.lookAt(eyePosition(), m_target, QVector3D(0, 1, 0));
+    const float viewWidth = float(width());
+    const float viewHeight = float(height());
+    const float aspect = viewHeight > 0.0f ? viewWidth / viewHeight : 1.0f;
+    const QMatrix4x4 proj = m_camera.projection(aspect, radius);
+    const QMatrix4x4 view = m_camera.viewMatrix();
     const QMatrix4x4 projView = proj * view;
 
     if (hasMesh) {
@@ -408,7 +513,7 @@ void GLViewport::drawMesh(const QMatrix4x4& projView)
 
     m_meshProg->bind();
     m_meshProg->setUniformValue("uMvp", projView);
-    const QVector3D eye = eyePosition();
+    const QVector3D eye = m_camera.eye();
     m_meshProg->setUniformValue("uLightPos", eye);
     m_meshProg->setUniformValue("uEyePos", eye);
     m_meshProg->setUniformValue("uBaseColor", QVector3D(1.0f, 1.0f, 1.0f));
@@ -456,14 +561,6 @@ void GLViewport::drawAxes(const QMatrix4x4& projView)
     m_axesProg->release();
 }
 
-QVector3D GLViewport::eyePosition() const
-{
-    const float yaw = qDegreesToRadians(m_yaw);
-    const float pitch = qDegreesToRadians(m_pitch);
-    const QVector3D dir(qCos(pitch) * qSin(yaw), qSin(pitch), qCos(pitch) * qCos(yaw));
-    return m_target + dir * m_distance;
-}
-
 void GLViewport::mousePressEvent(QMouseEvent* event)
 {
     m_lastPos = event->pos();
@@ -476,15 +573,10 @@ void GLViewport::mouseMoveEvent(QMouseEvent* event)
     m_lastPos = event->pos();
 
     if (event->buttons() & Qt::LeftButton) {
-        m_yaw += delta.x() * 0.5f;
-        m_pitch = qBound(-89.0f, m_pitch + delta.y() * 0.5f, 89.0f);
+        m_camera.orbit(float(delta.x()), float(delta.y()));
         update();
     } else if (event->buttons() & (Qt::RightButton | Qt::MiddleButton)) {
-        const QVector3D viewDir = (m_target - eyePosition()).normalized();
-        const QVector3D right = QVector3D::crossProduct(viewDir, QVector3D(0, 1, 0)).normalized();
-        const QVector3D up = QVector3D::crossProduct(right, viewDir);
-        const float scale = m_distance * 0.0015f;
-        m_target += (-delta.x() * right + delta.y() * up) * scale;
+        m_camera.pan(float(delta.x()), float(delta.y()));
         update();
     }
     QOpenGLWidget::mouseMoveEvent(event);
@@ -493,8 +585,32 @@ void GLViewport::mouseMoveEvent(QMouseEvent* event)
 void GLViewport::wheelEvent(QWheelEvent* event)
 {
     const float steps = event->angleDelta().y() / 120.0f;
-    m_distance *= float(qPow(0.9, steps));
-    m_distance = qBound(0.01f, m_distance, 1e6f);
+    m_camera.zoom(steps);
     update();
     event->accept();
+}
+
+void GLViewport::dragEnterEvent(QDragEnterEvent* event)
+{
+    if (!event->mimeData()->hasUrls())
+        return;
+    for (const QUrl& url : event->mimeData()->urls()) {
+        const QString path = url.toLocalFile();
+        if (!path.isEmpty() && isSupportedModelFile(path)) {
+            event->acceptProposedAction();
+            return;
+        }
+    }
+}
+
+void GLViewport::dropEvent(QDropEvent* event)
+{
+    for (const QUrl& url : event->mimeData()->urls()) {
+        const QString path = url.toLocalFile();
+        if (!path.isEmpty() && isSupportedModelFile(path)) {
+            emit fileDropped(path);
+            event->acceptProposedAction();
+            return;
+        }
+    }
 }

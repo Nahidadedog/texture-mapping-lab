@@ -18,10 +18,16 @@ int main(int argc, char* argv[])
     window.loadPlugins();   // 扫描 <exe 目录>/plugins 并注册到主窗口
     window.show();
 
-    // 支持命令行直接打开模型：viewer3d.exe model.obj
+    // 支持命令行直接打开模型：viewer3d.exe model.obj | scene.gltf | scene.glb
     const QStringList args = QCoreApplication::arguments();
-    if (args.size() > 1 && args[1].endsWith(QStringLiteral(".obj"), Qt::CaseInsensitive))
-        window.loadModel(args[1]);
+    if (args.size() > 1) {
+        const QString arg = args[1];
+        const QString suffix = arg.mid(arg.lastIndexOf('.') + 1).toLower();
+        if (suffix == QLatin1String("obj") || suffix == QLatin1String("gltf")
+            || suffix == QLatin1String("glb")) {
+            window.loadModel(arg);
+        }
+    }
 
     return QApplication::exec();
 }

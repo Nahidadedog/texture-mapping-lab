@@ -84,12 +84,62 @@ file(WRITE "${_viewer3d_sync_script}"
      "file(MAKE_DIRECTORY \"${VIEWER3D_BIN_DIR}/data\")\n"
      "file(COPY_FILE \"${CMAKE_SOURCE_DIR}/plugin_config.json\" \"${VIEWER3D_BIN_DIR}/plugin_config.json\" ONLY_IF_DIFFERENT)\n")
 foreach(_file ${_viewer3d_data_files})
+    # COPY_FILE 不会自动创建目标子目录：首次加入新的 data 子目录（如 gltf/Box）时必须先 MAKE_DIRECTORY
+    get_filename_component(_dest_dir "${VIEWER3D_BIN_DIR}/data/${_file}" DIRECTORY)
     file(APPEND "${_viewer3d_sync_script}"
+         "file(MAKE_DIRECTORY \"${_dest_dir}\")\n"
          "file(COPY_FILE \"${CMAKE_SOURCE_DIR}/data/${_file}\" \"${VIEWER3D_BIN_DIR}/data/${_file}\" ONLY_IF_DIFFERENT)\n")
 endforeach()
 add_custom_target(viewer3d_runtime ALL
     COMMAND ${CMAKE_COMMAND} -P "${_viewer3d_sync_script}"
     COMMENT "Sync runtime data to bin/")
+
+# ------------------------------------------------------------
+# Dear ImGui：编辑器界面（场景层级 / 材质 / 光照 / 帧耗时窗口）。
+# 固定 v1.91.9（1.92 起改了字体系统与部分 API）。默认用 FetchContent 拉取源码；
+# 网络受限或想离线构建时：cmake -D VIEWER3D_IMGUI_DIR=<imgui 源码目录> ...
+# ImGui 自带 CMakeLists 但选项繁多，这里只编用得到的几个 .cpp + OpenGL3 后端，
+# 以静态库方式链进 viewer_core（不暴露给插件，所以是 PRIVATE）。
+# ------------------------------------------------------------
+set(VIEWER3D_IMGUI_TAG "v1.91.9" CACHE STRING "Dear ImGui git tag（FetchContent 用）")
+set(VIEWER3D_IMGUI_DIR "" CACHE PATH "Dear ImGui 源码目录（留空则由 FetchContent 下载）")
+if(NOT VIEWER3D_IMGUI_DIR)
+    include(FetchContent)
+    FetchContent_Declare(imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG ${VIEWER3D_IMGUI_TAG}
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(imgui)
+    set(VIEWER3D_IMGUI_DIR ${imgui_SOURCE_DIR})
+endif()
+if(NOT EXISTS "${VIEWER3D_IMGUI_DIR}/imgui.h")
+    message(FATAL_ERROR "找不到 Dear ImGui 源码：VIEWER3D_IMGUI_DIR=${VIEWER3D_IMGUI_DIR}")
+endif()
+add_library(imgui STATIC
+    "${VIEWER3D_IMGUI_DIR}/imgui.cpp"
+    "${VIEWER3D_IMGUI_DIR}/imgui_draw.cpp"
+    "${VIEWER3D_IMGUI_DIR}/imgui_tables.cpp"
+    "${VIEWER3D_IMGUI_DIR}/imgui_widgets.cpp"
+    "${VIEWER3D_IMGUI_DIR}/backends/imgui_impl_opengl3.cpp")
+target_include_directories(imgui PUBLIC
+    "${VIEWER3D_IMGUI_DIR}"
+    "${VIEWER3D_IMGUI_DIR}/backends")
+if(MSVC)
+    # 第三方代码不按本项目的 /W4 标准改，关掉警告，/utf-8 仍需要（源码里有 UTF-8 字符串）
+    target_compile_options(imgui PRIVATE /utf-8 /wd4100 /wd4189 /wd4244 /wd4245 /wd4456 /wd4457 /wd4458 /wd4459)
+else()
+    target_compile_options(imgui PRIVATE -w)
+endif()
+if(WIN32)
+    target_link_libraries(imgui PUBLIC opengl32)   # OpenGL3 后端自带函数加载器，需要 wglGetProcAddress
+elseif(APPLE)
+    find_library(FRAMEWORK OpenGL)
+    target_link_libraries(imgui PUBLIC ${FRAMEWORK})
+else()
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(imgui PUBLIC OpenGL::GL)
+endif()
+set_property(TARGET imgui PROPERTY FOLDER "third_party")
 
 add_subdirectory(core)      # 内核：abi / model / render / shell（DLL）
 add_subdirectory(scenes)    # 场景库：任务1走廊、任务2环境映射控件（静态库）

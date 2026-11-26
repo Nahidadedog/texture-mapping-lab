@@ -12,6 +12,10 @@ class QWidget;
 class GLViewport;
 class Mesh;
 
+namespace gltf {
+class GltfScene;
+} // namespace gltf
+
 // 内核与插件共享的上下文（插件 ABI 的一部分）。
 //
 // 设计原则：
@@ -27,13 +31,14 @@ public:
     GLViewport*     viewport = nullptr;     // OpenGL 渲染后端
     QPlainTextEdit* infoDisplay = nullptr;  // 底部信息栏
     QString         currentModelPath;
-    Mesh*           currentMesh = nullptr;  // 由主窗口持有，插件只读
+    Mesh*           currentMesh = nullptr;  // OBJ：由主窗口持有，插件只读；加载 glTF 时为 nullptr
+    gltf::GltfScene* currentScene = nullptr;// glTF：由主窗口持有，插件只读；加载 OBJ 时为 nullptr
 
     // ---------- 插件可调用的能力 ----------
     void appendInfo(const QString& text);
 
-    // 异步加载 OBJ：立即返回；解析在工作线程完成，结果在 GUI 线程回调。
-    // 返回值只表示“请求已受理”，真正的错误通过信息栏和回调报告。
+    // 异步加载模型（按后缀分派 .obj / .gltf / .glb）：立即返回；解析在工作线程完成，
+    // 结果在 GUI 线程回调。返回值只表示“请求已受理”，真正的错误通过信息栏和回调报告。
     bool loadModel(const QString& path, std::function<void(bool ok)> onDone = nullptr);
 
     // 把面板挂到右侧扩展区，所有权转移给内核。
