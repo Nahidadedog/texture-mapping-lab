@@ -24,10 +24,20 @@ int main(int argc, char* argv[])
 
     window.show();
 
-    // 支持命令行直接打开模型：viewer3d.exe model.obj
+    // 无界面自检：启动即进入内置演示场景
+    if (qEnvironmentVariableIsSet("VIEWER3D_DEMO"))
+        window.openDemoScene();
+
+    // 支持命令行直接打开模型：viewer3d.exe model.obj / scene.gltf / scene.glb
     const QStringList args = QCoreApplication::arguments();
-    if (args.size() > 1 && args[1].endsWith(QStringLiteral(".obj"), Qt::CaseInsensitive))
-        window.loadModel(args[1]);
+    if (args.size() > 1) {
+        const QString& path = args[1];
+        if (path.endsWith(QStringLiteral(".obj"), Qt::CaseInsensitive))
+            window.loadModel(path);
+        else if (path.endsWith(QStringLiteral(".gltf"), Qt::CaseInsensitive)
+                 || path.endsWith(QStringLiteral(".glb"), Qt::CaseInsensitive))
+            window.loadScene(path);
+    }
 
     return QApplication::exec();
 }

@@ -73,7 +73,8 @@ add_custom_target(viewer3d_runtime ALL
             ${CMAKE_SOURCE_DIR}/data ${VIEWER3D_BIN_DIR}/data
     COMMENT "Copy runtime data to bin/")
 
-add_subdirectory(core)      # 内核：主窗口、渲染视口、插件管理、纹理工具（DLL）
+add_subdirectory(third_party) # 第三方：imgui（编辑器 UI）、cgltf（glTF 解析）
+add_subdirectory(core)      # 内核：主窗口、渲染视口、场景编辑器、插件管理、纹理工具（DLL）
 add_subdirectory(scenes)    # 场景库：任务1走廊、任务2环境映射控件（静态库）
 add_subdirectory(app)       # 主程序 viewer3d.exe（任务3：插件化 3D 模型查看器）
 add_subdirectory(demos)     # 独立演示：task1_mipmap.exe、task2_envmap.exe
