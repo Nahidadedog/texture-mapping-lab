@@ -2,30 +2,21 @@
 
 #include <QOpenGLWidget>
 #include <QOpenGLFunctions_3_3_Core>
-#include <QElapsedTimer>
 #include <QMatrix4x4>
 #include <QVector3D>
 #include <QPoint>
 #include <QImage>
 
 #include "TextureUtils.h"
-#include "ViewerContext.h"
 #include "viewer_core_global.h"
 
 class Mesh;
-class Scene;
-class SceneRenderer;
-class ImGuiLayer;
-class EditorUi;
 class QOpenGLShaderProgram;
 class QOpenGLVertexArrayObject;
 class QOpenGLBuffer;
 
-// OpenGL 渲染后端。
-// 两条渲染路径：
-//   - OBJ 单网格：传统 Phong + 纹理 + 环境映射（旧插件体系使用）
-//   - glTF 场景：PBR 金属度-粗糙度 + 阴影贴图 + HDR（SceneRenderer）
-// 视口内叠加 ImGui 编辑器（场景树 / 检查器 / 渲染设置 / 性能分析）。
+// OpenGL 渲染后端（对应 Python 版 VTK 渲染器）。
+// 插件通过 ctx->viewport 调用公共接口：显示模式、光照、纹理、纹理过滤、环境映射、相机复位。
 class VIEWER_CORE_EXPORT GLViewport : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core
 {
     Q_OBJECT
@@ -36,14 +27,7 @@ public:
     explicit GLViewport(QWidget* parent = nullptr);
     ~GLViewport() override;
 
-    void setViewerContext(ViewerContext* context) { m_viewerContext = context; }
-
     void setMesh(Mesh* mesh);           // 不接管所有权，mesh 由主窗口持有
-
-    // glTF 场景（同样不接管所有权）；传 nullptr 关闭 PBR 路径
-    void setScene(Scene* scene);
-    Scene* scene() const { return m_scene; }
-    SceneRenderer* sceneRenderer() const { return m_sceneRenderer; }
 
     void setRenderMode(RenderMode mode);
     RenderMode renderMode() const { return m_renderMode; }
@@ -80,14 +64,6 @@ public:
     // 轨道相机：绕 target 旋转，yaw/pitch 为角度，distance 为到 target 的距离（插件可设定观察视角）
     void setCameraOrbit(float yawDeg, float pitchDeg, float distance, const QVector3D& target);
 
-    // 按当前场景 / 网格重新框选视角
-    void frameScene();
-    void frameBounds(const QVector3D& center, float radius);
-
-    void setEditorVisible(bool on) { m_editorVisible = on; update(); }
-    bool editorVisible() const { return m_editorVisible; }
-    void selectNode(int node);
-
 protected:
     void initializeGL() override;
     void resizeGL(int w, int h) override;
@@ -95,13 +71,7 @@ protected:
 
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
-    void mouseReleaseEvent(QMouseEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
-    void keyPressEvent(QKeyEvent* event) override;
-    void keyReleaseEvent(QKeyEvent* event) override;
-    void focusInEvent(QFocusEvent* event) override;
-    void focusOutEvent(QFocusEvent* event) override;
-    void leaveEvent(QEvent* event) override;
 
 private:
     void uploadMesh();
@@ -111,23 +81,10 @@ private:
     void drawMesh(const QMatrix4x4& projView);
     void drawAxes(const QMatrix4x4& projView);
     QVector3D eyePosition() const;
-    void ensureDefaultEnvironment();
 
     Mesh* m_mesh = nullptr;
     bool m_meshDirty = false;
     int m_indexCount = 0;
-
-    Scene* m_scene = nullptr;
-    SceneRenderer* m_sceneRenderer = nullptr;
-    ImGuiLayer* m_imgui = nullptr;
-    EditorUi* m_editor = nullptr;
-    ViewerContext* m_viewerContext = nullptr;
-    bool m_editorVisible = true;
-
-    QElapsedTimer m_frameTimer;
-    qint64 m_lastPaintNs = 0;
-    float m_fps = 0.0f;
-    bool m_cameraDragging = false;
 
     QOpenGLShaderProgram* m_meshProg = nullptr;
     QOpenGLShaderProgram* m_axesProg = nullptr;

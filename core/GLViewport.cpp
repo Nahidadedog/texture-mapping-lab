@@ -1,20 +1,13 @@
 #include "GLViewport.h"
 
-#include <QFocusEvent>
-#include <QKeyEvent>
 #include <QMouseEvent>
-#include <QTimer>
 #include <QWheelEvent>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLVertexArrayObject>
 #include <QOpenGLBuffer>
 #include <QtMath>
 
-#include "EditorUi.h"
-#include "ImGuiLayer.h"
 #include "Mesh.h"
-#include "Scene.h"
-#include "SceneRenderer.h"
 
 namespace {
 
@@ -152,37 +145,11 @@ QOpenGLShaderProgram* makeProgram(const char* vertSrc, const char* fragSrc)
 GLViewport::GLViewport(QWidget* parent) : QOpenGLWidget(parent)
 {
     setFocusPolicy(Qt::StrongFocus);
-    setMouseTracking(true);
-    m_frameTimer.start();
-    m_sceneRenderer = new SceneRenderer;
-    m_imgui = new ImGuiLayer;
-    m_editor = new EditorUi;
-
-    // 固定约 60Hz 的渲染节拍：编辑器交互与性能面板需要连续出帧，
-    // 但不放开跑满占用 GPU（QOpenGLWidget 的交换通常不带垂直同步）
-    auto* renderTimer = new QTimer(this);
-    renderTimer->setTimerType(Qt::PreciseTimer);
-    renderTimer->setInterval(16);
-    connect(renderTimer, &QTimer::timeout, this, QOverload<>::of(&QWidget::update));
-    renderTimer->start();
 }
 
 GLViewport::~GLViewport()
 {
     makeCurrent();
-    if (m_sceneRenderer) {
-        m_sceneRenderer->destroy(this);
-        delete m_sceneRenderer;
-        m_sceneRenderer = nullptr;
-    }
-    if (m_imgui) {
-        m_imgui->shutdown();
-        delete m_imgui;
-        m_imgui = nullptr;
-    }
-    delete m_editor;
-    m_editor = nullptr;
-
     if (m_texture) glDeleteTextures(1, &m_texture);
     if (m_envTexture) glDeleteTextures(1, &m_envTexture);
     delete m_ibo; delete m_uvVbo; delete m_nrmVbo; delete m_posVbo;
@@ -195,46 +162,10 @@ GLViewport::~GLViewport()
 
 void GLViewport::setMesh(Mesh* mesh)
 {
-    m_scene = nullptr;
-    if (m_sceneRenderer)
-        m_sceneRenderer->setScene(nullptr);
     m_mesh = mesh;
     m_meshDirty = true;
-    frameScene();
-}
-
-void GLViewport::setScene(Scene* scene)
-{
-    m_scene = scene;
-    if (m_sceneRenderer) {
-        m_sceneRenderer->setScene(scene);
-        if (scene)
-            ensureDefaultEnvironment();
-    }
-    if (scene) {
-        // 切换到 PBR 场景后停用旧的单网格路径
-        m_mesh = nullptr;
-        m_meshDirty = true;
-        m_indexCount = 0;
-    }
-    frameScene();
-}
-
-void GLViewport::ensureDefaultEnvironment()
-{
-    if (!m_sceneRenderer || !m_sceneRenderer->environmentPath().isEmpty())
-        return;
-    const QStringList environments = TextureUtils::listImages(TextureUtils::dataDir() + QStringLiteral("/env"));
-    if (environments.isEmpty())
-        return;
-    QString preferred;
-    for (const QString& file : environments) {
-        if (file.contains(QStringLiteral("kloofendal"))) {
-            preferred = file;
-            break;
-        }
-    }
-    m_sceneRenderer->setEnvironmentPath(preferred.isEmpty() ? environments.first() : preferred);
+    resetCamera();
+    update();
 }
 
 void GLViewport::setRenderMode(RenderMode mode)
@@ -323,35 +254,8 @@ void GLViewport::setReflectivity(float r)
 
 void GLViewport::resetCamera()
 {
-    frameScene();
-}
-
-void GLViewport::frameScene()
-{
-    if (m_scene) {
-        m_target = m_scene->center();
-        m_distance = qMax(m_scene->radius() * 2.8f, 3.0f);
-    } else if (m_mesh) {
-        m_target = m_mesh->center();
-        m_distance = m_mesh->boundingRadius() * 3.0f;
-    } else {
-        m_target = QVector3D(0, 0, 0);
-        m_distance = 60.0f;
-    }
-    update();
-}
-
-void GLViewport::frameBounds(const QVector3D& center, float radius)
-{
-    m_target = center;
-    m_distance = qBound(0.01f, radius * 2.8f, 1e6f);
-    update();
-}
-
-void GLViewport::selectNode(int node)
-{
-    if (m_editor)
-        m_editor->setSelectedNode(node);
+    m_target = m_mesh ? m_mesh->center() : QVector3D(0, 0, 0);
+    m_distance = m_mesh ? m_mesh->boundingRadius() * 3.0f : 60.0f;
     update();
 }
 
@@ -412,9 +316,6 @@ void GLViewport::initializeGL()
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
     m_skyVao->release();
-
-    if (m_imgui && !m_imgui->isInitialized())
-        m_imgui->initialize(devicePixelRatioF());
 }
 
 void GLViewport::resizeGL(int, int)
@@ -424,15 +325,7 @@ void GLViewport::resizeGL(int, int)
 
 void GLViewport::paintGL()
 {
-    const qint64 nowNs = m_frameTimer.nsecsElapsed();
-    const float deltaSeconds = m_lastPaintNs > 0 ? float((nowNs - m_lastPaintNs) / 1.0e9) : 1.0f / 60.0f;
-    m_lastPaintNs = nowNs;
-    if (deltaSeconds > 0.0005f) {
-        const float instantFps = 1.0f / deltaSeconds;
-        m_fps = m_fps <= 0.0f ? instantFps : m_fps * 0.9f + instantFps * 0.1f;
-    }
-    QElapsedTimer frameTimer;
-    frameTimer.start();
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     if (m_meshDirty)
         uploadMesh();
@@ -441,19 +334,12 @@ void GLViewport::paintGL()
     if (m_envDirty)
         rebuildEnvironment();
 
-    const int fbWidth = qMax(1, int(width() * devicePixelRatioF()));
-    const int fbHeight = qMax(1, int(height() * devicePixelRatioF()));
+    const bool hasMesh = m_mesh && m_indexCount > 0;
+    const bool drawSky = m_envEnabled && m_envTexture && m_skyboxVisible;
+    if (!hasMesh && !drawSky)
+        return;
 
-    // 先构建 ImGui 界面，使本帧的编辑器修改立即反映到渲染（数据共享，不经过拷贝）
-    const bool editorActive = m_editorVisible && m_imgui && m_imgui->isInitialized();
-    if (editorActive) {
-        m_imgui->beginFrame(width(), height(), devicePixelRatioF(), deltaSeconds);
-        if (m_editor && m_viewerContext)
-            m_editor->draw(this, m_viewerContext);
-    }
-
-    const float radius = m_scene ? m_scene->radius()
-                                 : (m_mesh ? m_mesh->boundingRadius() : 1.0f);
+    const float radius = hasMesh ? m_mesh->boundingRadius() : 1.0f;
     QMatrix4x4 proj;
     const float aspect = height() > 0 ? float(width()) / float(height()) : 1.0f;
     proj.perspective(45.0f, aspect, m_distance / 100.0f, m_distance * 100.0f + radius * 4.0f);
@@ -462,34 +348,13 @@ void GLViewport::paintGL()
     view.lookAt(eyePosition(), m_target, QVector3D(0, 1, 0));
     const QMatrix4x4 projView = proj * view;
 
-    if (m_scene && m_sceneRenderer) {
-        glClearColor(0.06f, 0.07f, 0.09f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        const int selectedNode = editorActive && m_editor ? m_editor->selectedNode() : -1;
-        m_sceneRenderer->render(this, static_cast<int>(defaultFramebufferObject()), fbWidth, fbHeight,
-                                view, proj, eyePosition(), selectedNode, m_renderMode == Wireframe);
-    } else {
-        glClearColor(0.15f, 0.15f, 0.17f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-        const bool hasMesh = m_mesh && m_indexCount > 0;
-        const bool drawSky = m_envEnabled && m_envTexture && m_skyboxVisible;
-        if (hasMesh) {
-            drawMesh(projView);
-            drawAxes(projView);
-        }
-        // 天空盒最后画：深度恒为 1，只填充模型没有覆盖的像素
-        if (drawSky)
-            drawSkybox(proj, view);
+    if (hasMesh) {
+        drawMesh(projView);
+        drawAxes(projView);
     }
-
-    if (editorActive)
-        m_imgui->endFrame();
-
-    if (m_sceneRenderer) {
-        const double cpuMs = frameTimer.nsecsElapsed() / 1.0e6;
-        m_sceneRenderer->reportCpuFrame(cpuMs, m_fps, fbWidth, fbHeight);
-    }
+    // 天空盒最后画：深度恒为 1，只填充模型没有覆盖的像素，节省片元计算
+    if (drawSky)
+        drawSkybox(proj, view);
 }
 
 void GLViewport::uploadMesh()
@@ -646,37 +511,14 @@ QVector3D GLViewport::eyePosition() const
 
 void GLViewport::mousePressEvent(QMouseEvent* event)
 {
-    if (m_editorVisible && m_imgui && m_imgui->isInitialized())
-        m_imgui->onMouseButton(event->button(), true, event->position().x(), event->position().y());
-    m_lastPos = event->position().toPoint();
-    if (m_editorVisible && m_imgui && m_imgui->wantsMouse()) {
-        event->accept();
-        return;
-    }
-    m_cameraDragging = true;
+    m_lastPos = event->pos();
     QOpenGLWidget::mousePressEvent(event);
 }
 
 void GLViewport::mouseMoveEvent(QMouseEvent* event)
 {
-    if (m_editorVisible && m_imgui && m_imgui->isInitialized())
-        m_imgui->onMouseMove(event->position().x(), event->position().y());
-
-    if (m_imgui && m_imgui->isInitialized()) {
-        // ImGui 捕获鼠标时改用其软件光标，隐藏系统箭头避免出现两个指针
-        if (m_imgui->wantsMouse())
-            setCursor(Qt::BlankCursor);
-        else
-            unsetCursor();
-    }
-
-    const QPoint delta = event->position().toPoint() - m_lastPos;
-    m_lastPos = event->position().toPoint();
-
-    if (!m_cameraDragging && m_editorVisible && m_imgui && m_imgui->wantsMouse()) {
-        event->accept();
-        return;
-    }
+    const QPoint delta = event->pos() - m_lastPos;
+    m_lastPos = event->pos();
 
     if (event->buttons() & Qt::LeftButton) {
         m_yaw += delta.x() * 0.5f;
@@ -693,80 +535,11 @@ void GLViewport::mouseMoveEvent(QMouseEvent* event)
     QOpenGLWidget::mouseMoveEvent(event);
 }
 
-void GLViewport::mouseReleaseEvent(QMouseEvent* event)
-{
-    if (m_editorVisible && m_imgui && m_imgui->isInitialized())
-        m_imgui->onMouseButton(event->button(), false, event->position().x(), event->position().y());
-    m_cameraDragging = false;
-    QOpenGLWidget::mouseReleaseEvent(event);
-}
-
 void GLViewport::wheelEvent(QWheelEvent* event)
 {
     const float steps = event->angleDelta().y() / 120.0f;
-    if (m_editorVisible && m_imgui && m_imgui->isInitialized())
-        m_imgui->onWheel(event->angleDelta().x() / 120.0f, steps,
-                         event->position().x(), event->position().y());
-    if (m_editorVisible && m_imgui && m_imgui->wantsMouse()) {
-        event->accept();
-        return;
-    }
     m_distance *= qPow(0.9, steps);
     m_distance = qBound(0.01f, m_distance, 1e6f);
     update();
     event->accept();
-}
-
-void GLViewport::keyPressEvent(QKeyEvent* event)
-{
-    const bool editorActive = m_editorVisible && m_imgui && m_imgui->isInitialized();
-    if (editorActive) {
-        m_imgui->onKey(event->key(), true);
-        if (!event->text().isEmpty() && !(event->modifiers() & (Qt::ControlModifier | Qt::AltModifier)))
-            m_imgui->onText(event->text());
-        if (m_imgui->wantsKeyboard()) {
-            event->accept();
-            return;
-        }
-    }
-    if (event->key() == Qt::Key_R) {
-        frameScene();
-        event->accept();
-        return;
-    }
-    QOpenGLWidget::keyPressEvent(event);
-}
-
-void GLViewport::keyReleaseEvent(QKeyEvent* event)
-{
-    if (m_editorVisible && m_imgui && m_imgui->isInitialized()) {
-        m_imgui->onKey(event->key(), false);
-        if (m_imgui->wantsKeyboard()) {
-            event->accept();
-            return;
-        }
-    }
-    QOpenGLWidget::keyReleaseEvent(event);
-}
-
-void GLViewport::focusInEvent(QFocusEvent* event)
-{
-    if (m_imgui && m_imgui->isInitialized())
-        m_imgui->onFocus(true);
-    QOpenGLWidget::focusInEvent(event);
-}
-
-void GLViewport::focusOutEvent(QFocusEvent* event)
-{
-    if (m_imgui && m_imgui->isInitialized())
-        m_imgui->onFocus(false);
-    QOpenGLWidget::focusOutEvent(event);
-}
-
-void GLViewport::leaveEvent(QEvent* event)
-{
-    if (m_imgui && m_imgui->isInitialized())
-        m_imgui->onMouseLeave();
-    unsetCursor();
-    QOpenGLWidget::leaveEvent(event);
 }
